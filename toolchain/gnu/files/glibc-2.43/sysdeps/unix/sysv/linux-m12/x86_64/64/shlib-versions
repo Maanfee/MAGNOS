@@ -1,0 +1,6 @@
+# x86_64-pc-linux-m12: glibc's configure searches sysdeps/unix/sysv/linux-m12
+# before sysdeps/unix/sysv/linux, and the first matching line wins
+# (scripts/soversions.awk). Only the dynamic linker's name differs from
+# x86_64-linux-gnu: M12 programs use M12's own ld.so (GCC's
+# GLIBC_DYNAMIC_LINKER64, toolchain/gnu/files/gcc-15.1.0/gcc/config/i386/m12.h).
+ld=ld-m12-x86-64.so.1

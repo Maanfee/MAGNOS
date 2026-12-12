@@ -1,0 +1,26 @@
+#!/bin/bash
+# m12-cc: build a C program for M12 (docs/EN/Toolchain.md) with the host's GCC,
+# binutils and static glibc (x86_64-linux-gnu): the output is an ELF64 SysV
+# AMD64 executable that runs on M12's LP64 personality (the `syscall`
+# instruction, Linux x86-64 numbers - docs/EN/AbiTarget.md).
+#   static, non-PIE      - no dynamic loader on M12 yet
+#   -Ttext-segment       - M12's user image window (abi/MemoryLayout.inc
+#                          USER_IMAGE_BASE; build.sh passes it as M12_IMAGE_BASE)
+#   max-page-size=4096   - every segment on its own pages: the loader's W^X
+#   noexecstack          - the stack is never executable on M12
+# Usage: m12-cc [gcc options] -o prog.elf prog.c ...
+set -e
+base=${M12_IMAGE_BASE:-0x20000000}
+cc=${M12_GCC:-gcc}
+if ! command -v "$cc" >/dev/null 2>&1; then
+    echo "m12-cc: $cc not found - install it: sudo apt install gcc libc6-dev" >&2
+    exit 2
+fi
+libc=$("$cc" -print-file-name=libc.a)
+if [ ! -f "$libc" ]; then
+    echo "m12-cc: no static glibc (libc.a) - install it: sudo apt install libc6-dev" >&2
+    exit 2
+fi
+exec "$cc" -static -no-pie -fno-pie \
+    -Wl,-Ttext-segment="$base" -Wl,-z,max-page-size=4096 -Wl,-z,noexecstack \
+    -Wl,--build-id=none "$@"

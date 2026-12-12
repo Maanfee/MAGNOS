@@ -1,0 +1,63 @@
+<Solution>
+  <Folder Name="/ABI/">
+    <File Path="abi/Abi.targets" />
+    <File Path="abi/Check-Abi.ps1" />
+    <File Path="abi/KernelConstants.inc" />
+    <File Path="abi/MemoryLayout.inc" />
+    <File Path="abi/PerCpu.inc" />
+    <File Path="abi/ProcessContext.inc" />
+    <File Path="abi/README.md" />
+    <File Path="abi/SyscallABI.inc" />
+  </Folder>
+  <Folder Name="/Build/">
+    <File Path="build/build.sh" />
+    <File Path="build/linker.ld" />
+    <File Path="build/run.sh" />
+    <File Path="build/user.ld" />
+  </Folder>
+  <Folder Name="/Compiler/">
+    <Project Path="compiler/AOT/M12.AOT.csproj" />
+    <Project Path="compiler/CompilerTests.Host/CompilerTests.Host.csproj" />
+  </Folder>
+  <Folder Name="/Compiler/Tools/">
+    <Project Path="compiler/Tools/AbiMatrixGen/AbiMatrixGen.csproj" />
+    <Project Path="compiler/Tools/OptFuzzGen/OptFuzzGen.csproj" />
+    <Project Path="compiler/Tools/TableGen/TableGen.csproj" />
+  </Folder>
+  <Folder Name="/Docs/">
+    <File Path="docs/EN/_TableOfContent.md" />
+    <File Path="docs/EN/AbiTarget.md" />
+    <File Path="docs/EN/BuildInstructions.md" />
+    <File Path="docs/EN/Capabilities.md" />
+    <File Path="docs/EN/CompilerArchitecture.md" />
+    <File Path="docs/EN/CompilerFeatures.md" />
+    <File Path="docs/EN/Devices.md" />
+    <File Path="docs/EN/GC.md" />
+    <File Path="docs/EN/Interrupts.md" />
+    <File Path="docs/EN/IPCContract.md" />
+    <File Path="docs/EN/MemoryLayout.md" />
+    <File Path="docs/EN/Network.md" />
+    <File Path="docs/EN/ProcessList.md" />
+    <File Path="docs/EN/RegressionTestTable.md" />
+    <File Path="docs/EN/SmpPlan.md" />
+    <File Path="docs/EN/Sockets.md" />
+    <File Path="docs/EN/SyscallABI.md" />
+    <File Path="docs/EN/Toolchain.md" />
+    <File Path="docs/EN/TTY.md" />
+    <File Path="docs/EN/UserLayout.md" />
+    <File Path="docs/EN/VFSContract.md" />
+  </Folder>
+  <Folder Name="/Launcher/">
+    <Project Path="launcher/M12.Bootstrapper/M12.Bootstrapper.csproj" />
+  </Folder>
+  <Folder Name="/Lib/">
+    <Project Path="lib/Platform.CoreLib/Platform.CoreLib.csproj" Id="28ac6ad0-7e61-42bd-90bb-95b6be07c2bf" />
+  </Folder>
+  <Folder Name="/OS/">
+    <Project Path="os/M12.Kernel/M12.Kernel.csproj" />
+    <Project Path="os/M12.User/M12.User.csproj" />
+  </Folder>
+  <Folder Name="/Solution Items/">
+    <File Path="README.md" />
+  </Folder>
+</Solution>

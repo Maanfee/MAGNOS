@@ -1,0 +1,2 @@
+This file is not an executable. `test csig` runs execve on it and expects
+ENOEXEC - the kernel reads it, finds no ELF header, and refuses it.

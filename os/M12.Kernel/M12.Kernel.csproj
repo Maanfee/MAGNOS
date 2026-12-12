@@ -1,0 +1,38 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!--**********************************************-->
+    <OutputPath>..\..\bin</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <!--**********************************************-->
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <Optimize>True</Optimize>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="Core\Tests\**" />
+    <EmbeddedResource Remove="Core\Tests\**" />
+    <None Remove="Core\Tests\**" />
+  </ItemGroup>
+
+
+  <!-- Platform.CoreLib (lib/Platform.CoreLib): M12's own corlib types -
+       List<T> (the process list), Nullable<T>, Span<T>, ReadOnlySpan<T>.
+       Compiled into the kernel as SOURCE, as in M12.User: M12AOT compiles
+       one assembly, and generic types are instantiated per use (an unused
+       one costs nothing). -->
+  <ItemGroup>
+    <Compile Include="..\..\lib\Platform.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- The ABI contract (abi/*.inc) as generated C# constants: M12.Abi.* -->
+  <Import Project="..\..\abi\Abi.targets" />
+
+</Project>

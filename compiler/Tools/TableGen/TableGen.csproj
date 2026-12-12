@@ -1,0 +1,21 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Prints the expected-value table of ArithTest or OptFuzzTest
+       (compiler/CompilerTests.Host) by running the suite on the CLR.
+       See Gen.cs for the command lines. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <Optimize>True</Optimize>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\CompilerTests.Host\*.cs" Exclude="..\..\CompilerTests.Host\Program.cs" />
+    <!-- ListTest uses Platform.CoreLib.List<T>: the same CoreLib sources as CompilerTests.Host -->
+    <Compile Include="..\..\..\lib\Platform.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

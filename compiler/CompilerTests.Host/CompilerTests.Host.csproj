@@ -1,0 +1,27 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Layer 1 of the compiler tests: runs the shared suites (CT.cs + the
+       *Test.cs files in this folder) on the real CLR as the oracle, then runs
+       M12AOT over bin/M12.User.dll (which links the same suite files) and
+       checks that every suite compiled. Program.cs/HostSink.cs are host-only.
+       Usage, from the repo root:
+         dotnet run (project: compiler/CompilerTests.Host) -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <!-- Same as the M12 projects: Roslyn folds the same patterns on both sides. -->
+    <Optimize>True</Optimize>
+    <!-- CompilerFeatureTest: stackalloc / sizeof / pointers -->
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <!-- ListTest: Platform.CoreLib.List<T> - the same source M12.Kernel and
+       M12.User compile (lib/Platform.CoreLib), run here on the CLR as the oracle. -->
+
+  <ItemGroup>
+    <Compile Include="..\..\lib\Platform.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>

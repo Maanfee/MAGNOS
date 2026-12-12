@@ -1,0 +1,183 @@
+diff -ruN m12po/binutils-2.44/config.sub m12pt/binutils-2.44/config.sub
+--- m12po/binutils-2.44/config.sub	2025-02-02 03:30:00.000000000 +0330
++++ m12pt/binutils-2.44/config.sub	2026-10-18 14:10:08.952522439 +0330
+@@ -2005,6 +2005,7 @@
+ 	| emx* \
+ 	| es* \
+ 	| fiwix* \
++	| m12* \
+ 	| freebsd* \
+ 	| fuchsia* \
+ 	| genix* \
+@@ -2210,7 +2211,7 @@
+ case $kernel-$os-$obj in
+ 	linux-gnu*- | linux-android*- | linux-dietlibc*- | linux-llvm*- \
+ 		    | linux-mlibc*- | linux-musl*- | linux-newlib*- \
+-		    | linux-relibc*- | linux-uclibc*- | linux-ohos*- )
++		    | linux-relibc*- | linux-uclibc*- | linux-ohos*- | linux-m12*- )
+ 		;;
+ 	uclinux-uclibc*- | uclinux-gnu*- )
+ 		;;
+diff -ruN m12po/binutils-2.44/ld/Makefile.am m12pt/binutils-2.44/ld/Makefile.am
+--- m12po/binutils-2.44/ld/Makefile.am	2025-02-02 03:30:00.000000000 +0330
++++ m12pt/binutils-2.44/ld/Makefile.am	2026-10-18 14:10:08.977427996 +0330
+@@ -462,6 +462,7 @@
+ 	eelf_x86_64_cloudabi.c \
+ 	eelf_x86_64_fbsd.c \
+ 	eelf_x86_64_haiku.c \
++	eelf_x86_64_m12.c \
+ 	eelf_x86_64_sol2.c \
+ 	ehppa64linux.c \
+ 	ei386pep.c \
+diff -ruN m12po/binutils-2.44/ld/Makefile.in m12pt/binutils-2.44/ld/Makefile.in
+--- m12po/binutils-2.44/ld/Makefile.in	2025-02-02 03:30:00.000000000 +0330
++++ m12pt/binutils-2.44/ld/Makefile.in	2026-10-18 14:10:08.980276294 +0330
+@@ -972,6 +972,7 @@
+ 	eelf_x86_64_cloudabi.c \
+ 	eelf_x86_64_fbsd.c \
+ 	eelf_x86_64_haiku.c \
++	eelf_x86_64_m12.c \
+ 	eelf_x86_64_sol2.c \
+ 	ehppa64linux.c \
+ 	ei386pep.c \
+diff -ruN m12po/binutils-2.44/ld/configure.tgt m12pt/binutils-2.44/ld/configure.tgt
+--- m12po/binutils-2.44/ld/configure.tgt	2025-02-02 03:30:00.000000000 +0330
++++ m12pt/binutils-2.44/ld/configure.tgt	2026-10-18 14:10:08.974257251 +0330
+@@ -1005,6 +1005,9 @@
+ x86_64-*-haiku*)	targ_emul=elf_x86_64_haiku
+ 			targ_extra_emuls="elf_x86_64 elf_i386_haiku"
+ 			;;
++x86_64-*-linux-m12*)	targ_emul=elf_x86_64_m12
++			targ_extra_emuls="elf_x86_64 elf_i386"
++			;;
+ x86_64-*-linux-gnux32)	targ_emul=elf32_x86_64
+ 			targ_extra_emuls="elf_x86_64 elf_i386 elf_iamcu"
+ 			targ_extra_libpath="elf_i386 elf_iamcu elf_x86_64"
+diff -ruN m12po/binutils-2.44/ld/emulparams/elf_x86_64_m12.sh m12pt/binutils-2.44/ld/emulparams/elf_x86_64_m12.sh
+--- m12po/binutils-2.44/ld/emulparams/elf_x86_64_m12.sh	1970-01-01 03:30:00.000000000 +0330
++++ m12pt/binutils-2.44/ld/emulparams/elf_x86_64_m12.sh	2026-10-18 14:10:08.903263825 +0330
+@@ -0,0 +1,7 @@
++# x86_64-pc-linux-m12: the Linux x86-64 ABI on M12's LP64 personality
++# (docs/EN/AbiTarget.md, "x86_64-pc-linux-m12"). Same as elf_x86_64 except
++# that a non-PIE executable lives in M12's user image window
++# (USER_IMAGE_BASE, abi/SyscallABI.inc) instead of 0x400000. PIEs and
++# shared objects are placed by the loader / ld.so as on Linux.
++source_sh ${srcdir}/emulparams/elf_x86_64.sh
++TEXT_START_ADDR=0x20000000
+diff -ruN m12po/coreutils-9.7/build-aux/config.sub m12pt/coreutils-9.7/build-aux/config.sub
+--- m12po/coreutils-9.7/build-aux/config.sub	2024-08-11 17:28:11.000000000 +0330
++++ m12pt/coreutils-9.7/build-aux/config.sub	2026-10-18 14:10:08.968287913 +0330
+@@ -2005,6 +2005,7 @@
+ 	| emx* \
+ 	| es* \
+ 	| fiwix* \
++	| m12* \
+ 	| freebsd* \
+ 	| fuchsia* \
+ 	| genix* \
+@@ -2210,7 +2211,7 @@
+ case $kernel-$os-$obj in
+ 	linux-gnu*- | linux-android*- | linux-dietlibc*- | linux-llvm*- \
+ 		    | linux-mlibc*- | linux-musl*- | linux-newlib*- \
+-		    | linux-relibc*- | linux-uclibc*- | linux-ohos*- )
++		    | linux-relibc*- | linux-uclibc*- | linux-ohos*- | linux-m12*- )
+ 		;;
+ 	uclinux-uclibc*- | uclinux-gnu*- )
+ 		;;
+diff -ruN m12po/gcc-15.1.0/config.sub m12pt/gcc-15.1.0/config.sub
+--- m12po/gcc-15.1.0/config.sub	2025-04-25 11:47:59.000000000 +0330
++++ m12pt/gcc-15.1.0/config.sub	2026-10-18 14:10:08.957724563 +0330
+@@ -1749,7 +1749,7 @@
+ 	     | onefs* | tirtos* | phoenix* | fuchsia* | redox* | bme* \
+ 	     | midnightbsd* | amdhsa* | unleashed* | emscripten* | wasi* \
+ 	     | nsk* | powerunix* | genode* | zvmoe* | qnx* | emx* | zephyr* \
+-	     | fiwix* )
++	     | fiwix* | m12* )
+ 		;;
+ 	# This one is extra strict with allowed versions
+ 	sco3.2v2 | sco3.2v[4-9]* | sco5v6*)
+@@ -1767,7 +1767,7 @@
+ # (given a valid OS), if there is a kernel.
+ case $kernel-$os in
+ 	linux-gnu* | linux-dietlibc* | linux-android* | linux-newlib* \
+-		   | linux-musl* | linux-relibc* | linux-uclibc* )
++		   | linux-musl* | linux-relibc* | linux-uclibc* | linux-m12* )
+ 		;;
+ 	uclinux-uclibc* )
+ 		;;
+diff -ruN m12po/gcc-15.1.0/gcc/config/i386/m12.h m12pt/gcc-15.1.0/gcc/config/i386/m12.h
+--- m12po/gcc-15.1.0/gcc/config/i386/m12.h	1970-01-01 03:30:00.000000000 +0330
++++ m12pt/gcc-15.1.0/gcc/config/i386/m12.h	2026-10-18 14:10:08.918001884 +0330
+@@ -0,0 +1,28 @@
++/* Target definitions for x86_64-pc-linux-m12: the Linux x86-64 ABI
++   (System V AMD64, Linux syscall numbers and -errno, glibc) on the M12
++   kernel's LP64 personality.  See docs/EN/AbiTarget.md in the M12 tree.
++   Included after i386/linux64.h; only what differs from
++   x86_64-linux-gnu is here.  */
++
++/* M12's own glibc build: a dynamic linker of its own, so an M12 program
++   never picks up a Linux ld.so that happens to be on the same disk.  */
++#undef GLIBC_DYNAMIC_LINKER64
++#define GLIBC_DYNAMIC_LINKER64 "/lib64/ld-m12-x86-64.so.1"
++
++/* ld's M12 emulation: a non-PIE executable is linked at M12's user
++   image window (USER_IMAGE_BASE = 0x20000000) instead of 0x400000.  */
++#undef GNU_USER_LINK_EMULATION64
++#define GNU_USER_LINK_EMULATION64 "elf_x86_64_m12"
++
++/* __linux__ and friends stay: the ABI programs see is Linux's.  __m12__
++   tells code that it runs on M12 (no vDSO; MAP_SHARED works, through
++   M12's page cache; user pointers below 1 GB).  */
++#undef TARGET_OS_CPP_BUILTINS
++#define TARGET_OS_CPP_BUILTINS()		\
++  do						\
++    {						\
++      GNU_USER_TARGET_OS_CPP_BUILTINS ();	\
++      builtin_define ("__m12__");		\
++      builtin_assert ("system=m12");		\
++    }						\
++  while (0)
+diff -ruN m12po/gcc-15.1.0/gcc/config.gcc m12pt/gcc-15.1.0/gcc/config.gcc
+--- m12po/gcc-15.1.0/gcc/config.gcc	2025-04-25 11:48:00.000000000 +0330
++++ m12pt/gcc-15.1.0/gcc/config.gcc	2026-10-18 14:10:08.983873792 +0330
+@@ -2073,6 +2073,9 @@
+ 	case ${target} in
+ 	x86_64-*-linux*)
+ 		tm_file="${tm_file} linux.h linux-android.h i386/linux-common.h i386/linux64.h"
++		case ${target} in
++		*-linux-m12*) tm_file="${tm_file} i386/m12.h" ;;
++		esac
+ 		extra_options="${extra_options} linux-android.opt"
+ 	  	;;
+ 	x86_64-*-kfreebsd*-gnu)
+diff -ruN m12po/glibc-2.43/scripts/config.sub m12pt/glibc-2.43/scripts/config.sub
+--- m12po/glibc-2.43/scripts/config.sub	2026-01-24 00:24:00.000000000 +0330
++++ m12pt/glibc-2.43/scripts/config.sub	2026-10-18 14:10:08.962767496 +0330
+@@ -1754,7 +1754,7 @@
+ 	     | onefs* | tirtos* | phoenix* | fuchsia* | redox* | bme* \
+ 	     | midnightbsd* | amdhsa* | unleashed* | emscripten* | wasi* \
+ 	     | nsk* | powerunix* | genode* | zvmoe* | qnx* | emx* | zephyr* \
+-	     | fiwix* )
++	     | fiwix* | m12* )
+ 		;;
+ 	# This one is extra strict with allowed versions
+ 	sco3.2v2 | sco3.2v[4-9]* | sco5v6*)
+@@ -1772,7 +1772,7 @@
+ # (given a valid OS), if there is a kernel.
+ case $kernel-$os in
+ 	linux-gnu* | linux-dietlibc* | linux-android* | linux-newlib* \
+-		   | linux-musl* | linux-relibc* | linux-uclibc* )
++		   | linux-musl* | linux-relibc* | linux-uclibc* | linux-m12* )
+ 		;;
+ 	uclinux-uclibc* )
+ 		;;
+diff -ruN m12po/glibc-2.43/sysdeps/unix/sysv/linux-m12/x86_64/64/shlib-versions m12pt/glibc-2.43/sysdeps/unix/sysv/linux-m12/x86_64/64/shlib-versions
+--- m12po/glibc-2.43/sysdeps/unix/sysv/linux-m12/x86_64/64/shlib-versions	1970-01-01 03:30:00.000000000 +0330
++++ m12pt/glibc-2.43/sysdeps/unix/sysv/linux-m12/x86_64/64/shlib-versions	2026-10-18 14:10:08.948335892 +0330
+@@ -0,0 +1,6 @@
++# x86_64-pc-linux-m12: glibc's configure searches sysdeps/unix/sysv/linux-m12
++# before sysdeps/unix/sysv/linux, and the first matching line wins
++# (scripts/soversions.awk). Only the dynamic linker's name differs from
++# x86_64-linux-gnu: M12 programs use M12's own ld.so (GCC's
++# GLIBC_DYNAMIC_LINKER64, toolchain/gnu/files/gcc-15.1.0/gcc/config/i386/m12.h).
++ld=ld-m12-x86-64.so.1
