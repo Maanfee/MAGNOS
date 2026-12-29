@@ -20,7 +20,7 @@ namespace M12.Kernel;
 ///     of its own each; the kernel alone programs them: the capability
 ///     registers are refused to the manager while the device is owned, the
 ///     MSI-X table is not in the owner's mapping of its BAR. Messages only: no
-///     device's line (INTx) is ever used (2026-12-02) - its INTx Disable bit is
+///     device's line (INTx) is ever used - its INTx Disable bit is
 ///     set at its listing and whenever the kernel writes its command register
 ///     (every line is masked at the I/O APIC anyway), and DEV_IRQ_BIND /
 ///     DEV_IRQ_ACK are retired (ENOSYS). A device without a message is polled;
@@ -36,7 +36,6 @@ namespace M12.Kernel;
 /// </summary>
 public static class PCI
 {
-    public const int MaxDevices = 32;
     public const int MaxDma = 64;
     public const int Bars = 6;
     public const int KindNone = 0, KindMem32 = 1, KindMem64 = 2, KindIo = 3, KindUpper = 4;
@@ -46,49 +45,23 @@ public static class PCI
     private const long MaxBarMap = 64L * 1024 * 1024;     // a mapping's ceiling
     private const int MaxDmaBytes = 4 * 1024 * 1024;
 
-    private static int count;
+    private static List<PciDevice>? devices;  // every function listed, a device's number is its place; none is ever removed
     private static int managerPid = -1;
-    private static int[] bdf;
-    private static int[] ids;                // vendor | device << 16
-    private static int[] owner;              // -1 = free
-    private static int[] msiCap;             // the MSI capability's offset, 0 none
-    private static int[] msixCap;            // the MSI-X capability's, 0 none
-    private static int[] msixCount;          // its table's entries
-    private static int[] msixOk;             // 1 = its table and pending bits are where the kernel can program them
-    private static int[] msgOn;              // 1 = its messages were not confirmed off (MsiOff)
     private static int msiOffFailLeft;       // `test msi` (DEV_INFO 34): the next n "messages off" are not confirmed
     private static int entryFailLeft;        // ... and the next n entry masks
-    private static int[] stuck;              // 1 = its last stop was not confirmed (QuiesceLocked): it may still master the bus
     private static int quiesceFailLeft;      // `test pci` (DEV_INFO 20): the next n stops count as not confirmed
-    private static long[] barBase;           // [dev * Bars + i]
-    private static long[] barSize;
-    private static int[] barKind;
-    private static int[] barMapped;          // the owner's address of a mapped BAR, 0 = none
     private static int[] dmaOwner;           // -1 = free slot
-    private static int[] dmaAddr;
+    private static long[] dmaAddr;
     private static long[] dmaPhys;
     private static int[] dmaFrames;
     private static long[] dmaUntil;            // a quarantined slot's release time (Clock.NowMs)
 
     private static void Ensure()
     {
-        if (bdf != null)
+        if (devices != null)
             return;
-        bdf = new int[MaxDevices];
-        ids = new int[MaxDevices];
-        owner = new int[MaxDevices];
-        stuck = new int[MaxDevices];
-        msiCap = new int[MaxDevices];
-        msixCap = new int[MaxDevices];
-        msixCount = new int[MaxDevices];
-        msixOk = new int[MaxDevices];
-        msgOn = new int[MaxDevices];
-        barBase = new long[MaxDevices * Bars];
-        barSize = new long[MaxDevices * Bars];
-        barKind = new int[MaxDevices * Bars];
-        barMapped = new int[MaxDevices * Bars];
         dmaOwner = new int[MaxDma];
-        dmaAddr = new int[MaxDma];
+        dmaAddr = new long[MaxDma];
         dmaPhys = new long[MaxDma];
         dmaFrames = new int[MaxDma];
         dmaUntil = new long[MaxDma];
@@ -98,6 +71,7 @@ public static class PCI
             dmaOwner[i] = DmaUnused;
             i = i + 1;
         }
+        devices = new List<PciDevice>();
     }
 
     private static int Self()
@@ -122,17 +96,23 @@ public static class PCI
         return 0;
     }
 
-    private static int ValidDev(int d)
+    private static int Count()
     {
-        if (d < 0 || d >= count)
-            return 0;
-        return 1;
+        return devices == null ? 0 : devices.Count;
+    }
+
+    // the device user space calls `index`, null: there is none
+    private static PciDevice? Listed(int index)
+    {
+        if (index < 0 || index >= Count())
+            return null;
+        return devices![index];
     }
 
     // ---- SYS_DEV ----
 
     /// <summary>SYS_DEV(op, block): block = int[8] (in; DMA_ALLOC writes [6]/[7]).</summary>
-    public static int Op(int op, int block)
+    public static long Op(int op, long block)
     {
         if (block == 0 || UserAccess.IsValidUserBufferForWrite(block, 32) == 0)
             return Capability.Fail(Capability.EFAULT);
@@ -160,7 +140,7 @@ public static class PCI
             return MapBar(self, a, b);
         if (op == M12.Abi.SyscallABI.DEV_COMMAND)
             return Command(self, a, b);
-        // a device's line (INTx): retired 2026-12-02 - messages only (MSI / MSI-X)
+        // a device's line (INTx): retired - messages only (MSI / MSI-X)
         if (op == M12.Abi.SyscallABI.DEV_IRQ_BIND || op == M12.Abi.SyscallABI.DEV_IRQ_ACK)
             return Capability.Fail(Capability.ENOSYS);
         if (op == M12.Abi.SyscallABI.DEV_MSI_BIND)
@@ -168,7 +148,7 @@ public static class PCI
         if (op == M12.Abi.SyscallABI.DEV_DMA_ALLOC)
         {
             long phys = 0;
-            int r = DmaAlloc(self, a, b, c);
+            long r = DmaAlloc(self, a, b, c);
             if (r > 0)
                 phys = PhysOfDma(self, r);
             UserCopy.WriteU32ToUser(block + 24, (int)phys);
@@ -176,7 +156,7 @@ public static class PCI
             return r;
         }
         if (op == M12.Abi.SyscallABI.DEV_DMA_FREE)
-            return DmaFree(self, a);
+            return DmaFree(self, (long)(uint)a | ((long)b << 32));   // {addr low, addr high}: in the high window
         if (op == M12.Abi.SyscallABI.DEV_RELEASE)
             return Release(self, a);
         if (op == M12.Abi.SyscallABI.DEV_NETSTACK)
@@ -269,9 +249,8 @@ public static class PCI
     // file on the disk they serve - so each finds its controller itself: config
     // reads, the listing of a function of ITS class (IsDiskFunction) and taking
     // it while it is free. Nothing else. 1 = the AHCI driver, 2 = the NVMe one,
-    // 3 = the USB host controller's (DRV/XHCI.ELF, SVC_USB: a boot module since
-    // 2026-12-06 - the USB disk can hold the volume; before, Init started it with
-    // CAP_SYS_RAWIO and it took the xHCI function the PCI manager had listed).
+    // 3 = the USB host controller's (DRV/XHCI.ELF, SVC_USB: a boot module -
+    // the USB disk can hold the volume).
     private static int IsDiskDriver(int self)
     {
         if (self < 0 || Live(self) == 0)
@@ -292,11 +271,11 @@ public static class PCI
     {
         int cls = (PciConfig.Read32(bdfArg, 0x08) >> 8) & 0xFFFFFF;
         int k = IsDiskDriver(self);
-        if (k == 1 && (cls >> 8) == 0x0106)
+        if (k == 1 && (cls >> 8) == (M12.Abi.SyscallABI.PCI_CLASS_AHCI >> 8))
             return 1;
-        if (k == 2 && cls == 0x010802)
+        if (k == 2 && cls == M12.Abi.SyscallABI.PCI_CLASS_NVME)
             return 1;
-        if (k == 3 && cls == 0x0C0330)
+        if (k == 3 && cls == M12.Abi.SyscallABI.PCI_CLASS_XHCI)
             return 1;
         return 0;
     }
@@ -313,12 +292,12 @@ public static class PCI
     // 1 iff [off, off + width) touches the MSI / MSI-X capability of device d: a
     // message names a vector, so from its listing on these are the kernel's
     // alone, owned or not
-    private static int MsiRegister(int d, int off, int width)
+    private static int MsiRegister(PciDevice d, int off, int width)
     {
         int end = off + width;
-        if (msiCap[d] != 0 && off < msiCap[d] + 24 && end > msiCap[d])
+        if (d.MsiCap != 0 && off < d.MsiCap + 24 && end > d.MsiCap)
             return 1;
-        if (msixCap[d] != 0 && off < msixCap[d] + 12 && end > msixCap[d])
+        if (d.MsixCap != 0 && off < d.MsixCap + 12 && end > d.MsixCap)
             return 1;
         return 0;
     }
@@ -343,8 +322,8 @@ public static class PCI
         if (ConfigArgs(bdfArg, off, width) == 0)
             return Capability.Fail(Capability.EINVAL);
         int f = KLock.Acquire(KLock.Dev);
-        int d = Find(bdfArg);
-        if (d >= 0 && (MsiRegister(d, off, width) != 0 || (owner[d] >= 0 && Protected(off, width) != 0)))
+        PciDevice? d = Listed(Find(bdfArg));
+        if (d != null && (MsiRegister(d, off, width) != 0 || (d.Owner >= 0 && Protected(off, width) != 0)))
         {
             KLock.Release(KLock.Dev, f);
             return Capability.Fail(Capability.EBUSY);
@@ -357,9 +336,9 @@ public static class PCI
     private static int Find(int bdfArg)
     {
         int i = 0;
-        while (i < count)
+        while (i < Count())
         {
-            if (bdf[i] == bdfArg)
+            if (devices![i].Bdf == bdfArg)
                 return i;
             i = i + 1;
         }
@@ -375,24 +354,20 @@ public static class PCI
         if (IsManager(self) == 0 && IsDiskFunction(self, bdfArg) == 0)
             return Capability.Fail(Capability.EPERM);
         int f = KLock.Acquire(KLock.Dev);
-        int d = Find(bdfArg);
-        if (d >= 0)
+        int at = Find(bdfArg);
+        if (at >= 0)
         {
             KLock.Release(KLock.Dev, f);
-            return d;
+            return at;
         }
         int id = PciConfig.Read32(bdfArg, 0);
-        if ((id & 0xFFFF) == 0xFFFF || count >= MaxDevices)
+        if ((id & 0xFFFF) == 0xFFFF)
         {
             KLock.Release(KLock.Dev, f);
-            if (count >= MaxDevices)
-                return Capability.Fail(M12.Abi.SyscallABI.ENOSPC);
             return Capability.Fail(Capability.ENODEV);
         }
-        d = count;
-        bdf[d] = bdfArg;
-        ids[d] = id;
-        owner[d] = -1;
+        // no limit of ours: only a function that answers gets here, once
+        PciDevice d = new PciDevice(Count(), bdfArg, id);
         // header type 0 has six BARs; a bridge (1) two; anything else none
         int htype = (PciConfig.Read32(bdfArg, 0x0C) >> 16) & 0x7F;
         int nbars = 0;
@@ -401,32 +376,23 @@ public static class PCI
         else if (htype == 1)
             nbars = 2;
         SizeBars(d, nbars);
-        // its line (INTx) off from the start: never used (2026-12-02)
+        // its line (INTx) off from the start: never used
         PciConfig.Write(bdfArg, 0x04, 2, PciConfig.Read(bdfArg, 0x04, 2) | CmdIntxOff);
         FindMsi(d, htype);
-        count = count + 1;
+        devices!.Add(d);                    // complete: IsDevicePhys reads the list without the lock
         KLock.Release(KLock.Dev, f);
-        return d;
+        return d.Index;
     }
 
     // The standard sizing: write all ones, read the mask back, restore -
     // with I/O and memory decoding off meanwhile (a half-written BAR must
     // not decode), a 64-bit BAR's two halves as one.
-    private static void SizeBars(int d, int nbars)
+    private static void SizeBars(PciDevice d, int nbars)
     {
-        int b = bdf[d];
+        int b = d.Bdf;
         int cmd = PciConfig.Read(b, 0x04, 2);
         PciConfig.Write(b, 0x04, 2, cmd & ~(CmdIo | CmdMem));
         int i = 0;
-        while (i < Bars)
-        {
-            barKind[d * Bars + i] = KindNone;
-            barBase[d * Bars + i] = 0;
-            barSize[d * Bars + i] = 0;
-            barMapped[d * Bars + i] = 0;
-            i = i + 1;
-        }
-        i = 0;
         while (i < nbars)
         {
             int off = 0x10 + i * 4;
@@ -434,15 +400,15 @@ public static class PCI
             PciConfig.Write32(b, off, -1);
             int mask = PciConfig.Read32(b, off);
             PciConfig.Write32(b, off, orig);
-            int slot = d * Bars + i;
+            PciBar bar = d.Bar[i];
             if ((orig & 1) != 0)
             {
                 long m = (long)(uint)(mask & ~3) | unchecked((long)0xFFFFFFFF00000000L);
                 if ((mask & ~3) != 0)
                 {
-                    barKind[slot] = KindIo;
-                    barBase[slot] = (uint)(orig & ~3);
-                    barSize[slot] = (-m) & 0xFFFFL;
+                    bar.Kind = KindIo;
+                    bar.Base = (uint)(orig & ~3);
+                    bar.Size = (-m) & 0xFFFFL;
                 }
                 i = i + 1;
             }
@@ -455,11 +421,11 @@ public static class PCI
                 long m = ((long)maskHi << 32) | (uint)(mask & ~15);
                 if (m != 0)
                 {
-                    barKind[slot] = KindMem64;
-                    barBase[slot] = ((long)origHi << 32) | (uint)(orig & ~15);
-                    barSize[slot] = -m;
+                    bar.Kind = KindMem64;
+                    bar.Base = ((long)origHi << 32) | (uint)(orig & ~15);
+                    bar.Size = -m;
                 }
-                barKind[slot + 1] = KindUpper;
+                d.Bar[i + 1].Kind = KindUpper;
                 i = i + 2;
             }
             else
@@ -467,9 +433,9 @@ public static class PCI
                 long m = (long)(uint)(mask & ~15) | unchecked((long)0xFFFFFFFF00000000L);
                 if ((mask & ~15) != 0)
                 {
-                    barKind[slot] = KindMem32;
-                    barBase[slot] = (uint)(orig & ~15);
-                    barSize[slot] = (-m) & 0xFFFFFFFFL;
+                    bar.Kind = KindMem32;
+                    bar.Base = (uint)(orig & ~15);
+                    bar.Size = (-m) & 0xFFFFFFFFL;
                 }
                 i = i + 1;
             }
@@ -479,16 +445,17 @@ public static class PCI
 
     // ---- ownership ----
 
-    private static int Assign(int self, int d, int pid)
+    private static int Assign(int self, int index, int pid)
     {
-        if (ValidDev(d) == 0)
+        PciDevice? d = Listed(index);
+        if (d == null)
             return Capability.Fail(Capability.EINVAL);
         if (Live(pid) == 0)
             return Capability.Fail(Capability.ESRCH);
         int to = Process.MemOf(pid);
         int f = KLock.Acquire(KLock.Dev);
         int r = 0;
-        int cur = owner[d];
+        int cur = d.Owner;
         if (cur >= 0 && Live(cur) == 0)
             cur = -1;
         if (IsManager(self) != 0 || cur == self)
@@ -501,7 +468,7 @@ public static class PCI
             if (cur >= 0)
                 r = Capability.Fail(Capability.EBUSY);
         }
-        else if (to == self && IsDiskFunction(self, bdf[d]) != 0)
+        else if (to == self && IsDiskFunction(self, d.Bdf) != 0)
         {
             // a disk driver (IsDiskDriver) takes its controller - a function of
             // its own class and only while it is free
@@ -515,41 +482,42 @@ public static class PCI
             // the device moves only once it is confirmed stopped: from a
             // live owner (quiesced now), or a free one whose last stop
             // failed (tried again). Else EIO - it stays where it is.
-            if ((cur >= 0 || stuck[d] != 0) && QuiesceLocked(d) == 0)
+            if ((cur >= 0 || d.Stuck != 0) && QuiesceLocked(d) == 0)
                 r = Capability.Fail(Capability.EIO);
             else
-                owner[d] = to;
+                d.Owner = to;
         }
         KLock.Release(KLock.Dev, f);
         return r;
     }
 
-    private static int Owns(int self, int d)
+    // the device `index` when self owns it, else null
+    private static PciDevice? Owned(int self, int index)
     {
-        if (ValidDev(d) == 0 || owner[d] != self)
-            return 0;
-        return 1;
+        PciDevice? d = Listed(index);
+        return d != null && d.Owner == self ? d : null;
     }
 
-    private static int MapBar(int self, int d, int i)
+    private static long MapBar(int self, int index, int i)
     {
         if (i < 0 || i >= Bars)
             return Capability.Fail(Capability.EINVAL);
         int f = KLock.Acquire(KLock.Dev);
-        if (Owns(self, d) == 0)
+        PciDevice? d = Owned(self, index);
+        if (d == null)
         {
             KLock.Release(KLock.Dev, f);
             return Capability.Fail(Capability.EPERM);
         }
-        int slot = d * Bars + i;
-        int k = barKind[slot];
-        long size = barSize[slot];
-        long b = barBase[slot];
-        int r;
+        PciBar bar = d.Bar[i];
+        int k = bar.Kind;
+        long size = bar.Size;
+        long b = bar.Base;
+        long r;
         if (k != KindMem32 && k != KindMem64)
             r = Capability.Fail(Capability.EINVAL);
-        else if (barMapped[slot] != 0)
-            r = barMapped[slot];
+        else if (bar.Mapped != 0)
+            r = bar.Mapped;
         else if (size <= 0 || size > MaxBarMap || b <= 0 || (b & 4095) != 0 || b + size < b)
             r = Capability.Fail(Capability.EINVAL);
         else
@@ -557,12 +525,12 @@ public static class PCI
             r = VMA.MapDeviceRange(b, (int)size, Paging.CacheDisable | Paging.WriteThrough);
             if (r > 0)
             {
-                barMapped[slot] = r;
+                bar.Mapped = r;
                 // not the MSI-X table (nor its pending bits): the kernel's
-                if (msixCap[d] != 0)
+                if (d.MsixCap != 0)
                 {
-                    PunchMsix(d, i, r, 4, msixCount[d] * 16);
-                    PunchMsix(d, i, r, 8, (msixCount[d] + 63) / 64 * 8);
+                    PunchMsix(d, i, r, 4, d.MsixCount * 16);
+                    PunchMsix(d, i, r, 8, (d.MsixCount + 63) / 64 * 8);
                 }
             }
         }
@@ -570,17 +538,18 @@ public static class PCI
         return r;
     }
 
-    private static void PunchMsix(int d, int bar, int addr, int reg, int bytes)
+    private static void PunchMsix(PciDevice d, int bar, long addr, int reg, int bytes)
     {
-        int w = PciConfig.Read32(bdf[d], msixCap[d] + reg);
+        int w = PciConfig.Read32(d.Bdf, d.MsixCap + reg);
         if ((w & 7) == bar)
             VMA.PunchDeviceRange(addr, w & ~7, bytes);
     }
 
-    private static int Command(int self, int d, int bits)
+    private static int Command(int self, int index, int bits)
     {
         int f = KLock.Acquire(KLock.Dev);
-        if (Owns(self, d) == 0)
+        PciDevice? d = Owned(self, index);
+        if (d == null)
         {
             KLock.Release(KLock.Dev, f);
             return Capability.Fail(Capability.EPERM);
@@ -592,13 +561,13 @@ public static class PCI
             KLock.Release(KLock.Dev, f);
             return Capability.Fail(Capability.EIO);
         }
-        int cmd = PciConfig.Read(bdf[d], 0x04, 2);
+        int cmd = PciConfig.Read(d.Bdf, 0x04, 2);
         // never its line (INTx): messages only - INTx Disable always set
         cmd = (cmd & ~CmdOwnerBits) | (bits & CmdOwnerBits) | CmdIntxOff;
         if ((bits & (CmdMem | CmdMaster)) != 0)
-            OpenUpstream(bdf[d]);
-        PciConfig.Write(bdf[d], 0x04, 2, cmd);
-        cmd = PciConfig.Read(bdf[d], 0x04, 2);      // what the device took (the caller checks its bits)
+            OpenUpstream(d.Bdf);
+        PciConfig.Write(d.Bdf, 0x04, 2, cmd);
+        cmd = PciConfig.Read(d.Bdf, 0x04, 2);      // what the device took (the caller checks its bits)
         KLock.Release(KLock.Dev, f);
         return cmd;
     }
@@ -610,9 +579,9 @@ public static class PCI
     {
         int bus = (bdfArg >> 8) & 0xFF;
         int i = 0;
-        while (bus != 0 && i < count)
+        while (bus != 0 && i < Count())
         {
-            int b = bdf[i];
+            int b = devices![i].Bdf;
             if (((PciConfig.Read32(b, 0x0C) >> 16) & 0x7F) == 1)
             {
                 int w = PciConfig.Read32(b, 0x18);          // primary, secondary, subordinate bus
@@ -635,14 +604,9 @@ public static class PCI
     // At the listing: the capability list (status bit 4, from 0x34) for MSI
     // (id 5) and MSI-X (id 0x11) - and both are switched off: whatever the
     // firmware left on would name vectors that are not ours.
-    private static void FindMsi(int d, int htype)
+    private static void FindMsi(PciDevice d, int htype)
     {
-        int b = bdf[d];
-        msiCap[d] = 0;
-        msixCap[d] = 0;
-        msixCount[d] = 0;
-        msixOk[d] = 0;
-        msgOn[d] = 0;
+        int b = d.Bdf;
         if (htype != 0 && htype != 1)
             return;
         if ((PciConfig.Read(b, 0x06, 2) & 0x10) == 0)
@@ -652,21 +616,21 @@ public static class PCI
         while (p >= 0x40 && guard < 48)
         {
             int id = PciConfig.Read(b, p, 1);
-            if (id == 0x05 && msiCap[d] == 0)
-                msiCap[d] = p;
-            else if (id == 0x11 && msixCap[d] == 0)
-                msixCap[d] = p;
+            if (id == 0x05 && d.MsiCap == 0)
+                d.MsiCap = p;
+            else if (id == 0x11 && d.MsixCap == 0)
+                d.MsixCap = p;
             p = PciConfig.Read(b, p + 1, 1) & 0xFC;
             guard = guard + 1;
         }
-        if (msixCap[d] != 0)
+        if (d.MsixCap != 0)
         {
-            msixCount[d] = (PciConfig.Read(b, msixCap[d] + 2, 2) & 0x7FF) + 1;
+            d.MsixCount = (PciConfig.Read(b, d.MsixCap + 2, 2) & 0x7FF) + 1;
             // the table and its pending bits must lie inside a memory BAR the
             // kernel reaches: else MSI-X is not used (and still switched off:
             // the capability is there, whether or not we can use it)
-            if (MsixArea(d, 4, msixCount[d] * 16) != 0 && MsixArea(d, 8, (msixCount[d] + 63) / 64 * 8) != 0)
-                msixOk[d] = 1;
+            if (MsixArea(d, 4, d.MsixCount * 16) != 0 && MsixArea(d, 8, (d.MsixCount + 63) / 64 * 8) != 0)
+                d.MsixOk = 1;
         }
         MsiOff(d, 0);                               // not confirmed: msgOn - no bus mastering until it is (Command)
     }
@@ -674,35 +638,35 @@ public static class PCI
     // The bus address of device d's MSI-X table (reg 4) or pending bits (reg
     // 8), `bytes` long; 0 when it is not wholly inside one of its memory BARs
     // or out of the identity map.
-    private static long MsixArea(int d, int reg, int bytes)
+    private static long MsixArea(PciDevice d, int reg, int bytes)
     {
-        int w = PciConfig.Read32(bdf[d], msixCap[d] + reg);
+        int w = PciConfig.Read32(d.Bdf, d.MsixCap + reg);
         int bir = w & 7;
         long off = (uint)(w & ~7);
         if (bir >= Bars)
             return 0;
-        int slot = d * Bars + bir;
-        if (barKind[slot] != KindMem32 && barKind[slot] != KindMem64)
+        PciBar bar = d.Bar[bir];
+        if (bar.Kind != KindMem32 && bar.Kind != KindMem64)
             return 0;
-        if (off + bytes > barSize[slot] || barBase[slot] <= 0 || barBase[slot] + off + bytes > Memory.MaxPhysMemSize)
+        if (off + bytes > bar.Size || bar.Base <= 0 || bar.Base + off + bytes > Memory.MaxPhysMemSize)
             return 0;
-        return barBase[slot] + off;
+        return bar.Base + off;
     }
 
-    private static int MsiKind(int d)
+    private static int MsiKind(PciDevice d)
     {
-        if (msixOk[d] != 0)
+        if (d.MsixOk != 0)
             return MsiKindMsix;
-        if (msiCap[d] != 0)
+        if (d.MsiCap != 0)
             return MsiKindMsi;
         return MsiKindNone;
     }
 
-    private static int MsiMessages(int d)
+    private static int MsiMessages(PciDevice d)
     {
         int k = MsiKind(d);
         if (k == MsiKindMsix)
-            return msixCount[d];
+            return d.MsixCount;
         if (k == MsiKindMsi)
             return 1;
         return 0;
@@ -712,23 +676,23 @@ public static class PCI
 
     // the MSI-X capability off in the device and read back off (a device that
     // is gone reads all ones: not off). 1, or 0 not confirmed.
-    private static int MsixCapOff(int d)
+    private static int MsixCapOff(PciDevice d)
     {
-        if (msixCap[d] == 0)
+        if (d.MsixCap == 0)
             return 1;
-        int c = PciConfig.Read(bdf[d], msixCap[d] + 2, 2);
-        PciConfig.Write(bdf[d], msixCap[d] + 2, 2, (c | MsixMaskAll) & ~MsixEnable);
-        c = PciConfig.Read(bdf[d], msixCap[d] + 2, 2);
+        int c = PciConfig.Read(d.Bdf, d.MsixCap + 2, 2);
+        PciConfig.Write(d.Bdf, d.MsixCap + 2, 2, (c | MsixMaskAll) & ~MsixEnable);
+        c = PciConfig.Read(d.Bdf, d.MsixCap + 2, 2);
         return c == 0xFFFF || (c & MsixEnable) != 0 ? 0 : 1;
     }
 
-    private static int MsiCapOff(int d)
+    private static int MsiCapOff(PciDevice d)
     {
-        if (msiCap[d] == 0)
+        if (d.MsiCap == 0)
             return 1;
-        int c = PciConfig.Read(bdf[d], msiCap[d] + 2, 2);
-        PciConfig.Write(bdf[d], msiCap[d] + 2, 2, c & ~1);
-        c = PciConfig.Read(bdf[d], msiCap[d] + 2, 2);
+        int c = PciConfig.Read(d.Bdf, d.MsiCap + 2, 2);
+        PciConfig.Write(d.Bdf, d.MsiCap + 2, 2, c & ~1);
+        c = PciConfig.Read(d.Bdf, d.MsiCap + 2, 2);
         return c == 0xFFFF || (c & 1) != 0 ? 0 : 1;
     }
 
@@ -740,7 +704,7 @@ public static class PCI
     // quiet 1: it cannot send for another reason (bus mastering confirmed off - a
     // message is a write; its one entry confirmed masked). That is enough for the
     // vectors - they are retired, not lost - and for nothing else.
-    private static int MsiOff(int d, int quiet)
+    private static int MsiOff(PciDevice d, int quiet)
     {
         int x = MsixCapOff(d);                      // both, always
         int m = MsiCapOff(d);
@@ -750,22 +714,22 @@ public static class PCI
             msiOffFailLeft = msiOffFailLeft - 1;    // `test msi`: the device does not confirm
             off = 0;
         }
-        msgOn[d] = off == 0 ? 1 : 0;
-        MSI.FreeDevice(d, off != 0 || quiet != 0 ? 1 : 0);
+        d.MsgOn = off == 0 ? 1 : 0;
+        MSI.FreeDevice(d.Index, off != 0 || quiet != 0 ? 1 : 0);
         return off;
     }
 
     // 1 iff device d may send messages none of which is bound: its last "off"
     // was not confirmed, or an enable bit is on (a firmware's). Under KLock.Dev.
-    private static int MessagesOn(int d)
+    private static int MessagesOn(PciDevice d)
     {
-        if (MSI.CountOf(d) != 0)
+        if (MSI.CountOf(d.Index) != 0)
             return 0;
-        if (msgOn[d] != 0)
+        if (d.MsgOn != 0)
             return 1;
-        if (msixCap[d] != 0 && (PciConfig.Read(bdf[d], msixCap[d] + 2, 2) & MsixEnable) != 0)
+        if (d.MsixCap != 0 && (PciConfig.Read(d.Bdf, d.MsixCap + 2, 2) & MsixEnable) != 0)
             return 1;
-        if (msiCap[d] != 0 && (PciConfig.Read(bdf[d], msiCap[d] + 2, 2) & 1) != 0)
+        if (d.MsiCap != 0 && (PciConfig.Read(d.Bdf, d.MsiCap + 2, 2) & 1) != 0)
             return 1;
         return 0;
     }
@@ -776,10 +740,10 @@ public static class PCI
     // owner) left the capability in, nothing of it may go out. The function mask
     // on and read back - then every entry masked and read back; only then is an
     // entry programmed, and the function mask taken off last (ProgramMsix). 0, -1.
-    private static int FirstMsix(int d, long table)
+    private static int FirstMsix(PciDevice d, long table)
     {
-        int b = bdf[d];
-        int cap = msixCap[d];
+        int b = d.Bdf;
+        int cap = d.MsixCap;
         if (MsiCapOff(d) == 0)                              // never both
             return -1;
         int c = PciConfig.Read(b, cap + 2, 2);
@@ -790,13 +754,13 @@ public static class PCI
         if (c == 0xFFFF || (c & (MsixEnable | MsixMaskAll)) != (MsixEnable | MsixMaskAll))
             return -1;
         int i = 0;
-        while (i < msixCount[d])
+        while (i < d.MsixCount)
         {
             Memory.WriteU32(table + i * 16L + 12, 1);
             i = i + 1;
         }
         i = 0;
-        while (i < msixCount[d])
+        while (i < d.MsixCount)
         {
             if ((Memory.ReadU32(table + i * 16L + 12) & 1) == 0)
                 return -1;
@@ -809,14 +773,14 @@ public static class PCI
     // Its table is in a memory BAR (decoding is on - checked). The entry is
     // written masked, read back, unmasked last; a later message of a device
     // touches its own entry only - the others are in use. 0, or -1 (UndoMsi).
-    private static int ProgramMsix(int d, int index, int v)
+    private static int ProgramMsix(PciDevice d, int index, int v)
     {
-        int b = bdf[d];
-        int cap = msixCap[d];
-        long table = MsixArea(d, 4, msixCount[d] * 16);
+        int b = d.Bdf;
+        int cap = d.MsixCap;
+        long table = MsixArea(d, 4, d.MsixCount * 16);
         if (table == 0)
             return -1;
-        int first = MSI.CountOf(d) == 1 ? 1 : 0;
+        int first = MSI.CountOf(d.Index) == 1 ? 1 : 0;
         if (first != 0 && FirstMsix(d, table) != 0)
             return -1;
         long e = table + index * 16L;
@@ -841,12 +805,12 @@ public static class PCI
         return 0;
     }
 
-    // MSI: one message (an x86 without interrupt remapping takes no more). Off,
+    // MSI: one message (an x64 machine without interrupt remapping takes no more). Off,
     // and read back off, while its address and data change.
-    private static int ProgramMsi(int d, int v)
+    private static int ProgramMsi(PciDevice d, int v)
     {
-        int b = bdf[d];
-        int cap = msiCap[d];
+        int b = d.Bdf;
+        int cap = d.MsiCap;
         if (MsixCapOff(d) == 0 || MsiCapOff(d) == 0)        // never both
             return -1;
         int c = PciConfig.Read(b, cap + 2, 2) & ~0x71;      // off, one message
@@ -879,29 +843,28 @@ public static class PCI
     /// EAGAIN: none now, retired ones will be (MSI.cs) - try again; EIO: the
     /// device did not take it - then the message is off again (its line stays
     /// off: never used).</summary>
-    private static int MsiBind(int self, int d, int index)
+    private static int MsiBind(int self, int device, int index)
     {
         int f = KLock.Acquire(KLock.Dev);
         int r;
-        int kind = MsiKindNone;
-        if (Owns(self, d) != 0)
-            kind = MsiKind(d);
-        if (Owns(self, d) == 0)
+        PciDevice? d = Owned(self, device);
+        int kind = d != null ? MsiKind(d) : MsiKindNone;
+        if (d == null)
             r = Capability.Fail(Capability.EPERM);
         else if (kind == MsiKindNone)
             r = Capability.Fail(Capability.ENODEV);
         else if (index < 0 || index >= MsiMessages(d))
             r = Capability.Fail(Capability.EINVAL);
-        else if (MSI.Find(d, index) >= 0)
-            r = MSI.Bit(MSI.Find(d, index));                // bound already
-        else if (kind == MsiKindMsix && (PciConfig.Read(bdf[d], 0x04, 2) & CmdMem) == 0)
+        else if (MSI.Find(d.Index, index) >= 0)
+            r = MSI.Bit(MSI.Find(d.Index, index));                // bound already
+        else if (kind == MsiKindMsix && (PciConfig.Read(d.Bdf, 0x04, 2) & CmdMem) == 0)
             r = Capability.Fail(Capability.EINVAL);
         else
         {
             int bit = FreeNotifyBit(self);
             int v = -1;
             if (bit >= 0)
-                v = MSI.Alloc(d, index, self, bit);
+                v = MSI.Alloc(d.Index, index, self, bit);
             if (v == -2)
                 r = Capability.Fail(Capability.EAGAIN);
             else if (v < 0)
@@ -922,7 +885,7 @@ public static class PCI
                 }
                 else
                 {
-                    msgOn[d] = 0;                           // what is on is ours
+                    d.MsgOn = 0;                           // what is on is ours
                     r = 1 << bit;
                 }
             }
@@ -935,12 +898,12 @@ public static class PCI
 
     // message `index` of device d was not taken (vector v): this entry masked;
     // with no other message of the device, all off. Under KLock.Dev.
-    private static void UndoMsi(int d, int index, int v)
+    private static void UndoMsi(PciDevice d, int index, int v)
     {
         int masked = 0;
         if (MsiKind(d) == MsiKindMsix)
         {
-            long table = MsixArea(d, 4, msixCount[d] * 16);
+            long table = MsixArea(d, 4, d.MsixCount * 16);
             if (table != 0)
             {
                 Memory.WriteU32(table + index * 16L + 12, 1);
@@ -953,7 +916,7 @@ public static class PCI
             entryFailLeft = entryFailLeft - 1;              // `test msi`: not confirmed either
             masked = 0;
         }
-        if (MSI.CountOf(d) > 1)                             // v is still counted
+        if (MSI.CountOf(d.Index) > 1)                             // v is still counted
         {
             MSI.FreeVector(v, masked);
             return;
@@ -965,19 +928,20 @@ public static class PCI
     // leave - MSI-X on, the function not masked, entry i live with a message of
     // its own (to the boot CPU, a vector no device has), the others masked. The
     // vector, 0x40 up, or -1.
-    private static int FirmwareTest(int self, int d, int i)
+    private static int FirmwareTest(int self, int index, int i)
     {
-        if (Owns(self, d) == 0)
+        PciDevice? d = Owned(self, index);
+        if (d == null)
             return Capability.Fail(Capability.EPERM);
-        if (MsiKind(d) != MsiKindMsix || i < 0 || i >= msixCount[d])
+        if (MsiKind(d) != MsiKindMsix || i < 0 || i >= d.MsixCount)
             return Capability.Fail(Capability.EINVAL);
         int f = KLock.Acquire(KLock.Dev);
-        long table = MsixArea(d, 4, msixCount[d] * 16);
+        long table = MsixArea(d, 4, d.MsixCount * 16);
         int v = MSI.TestFree();
         if (table != 0 && v >= 0)
         {
             int k = 0;
-            while (k < msixCount[d])
+            while (k < d.MsixCount)
             {
                 Memory.WriteU32(table + k * 16L + 12, 1);
                 k = k + 1;
@@ -986,8 +950,8 @@ public static class PCI
             Memory.WriteU32(table + i * 16L + 4, 0);
             Memory.WriteU32(table + i * 16L + 8, InterruptVectors.MsiBase + v);
             Memory.WriteU32(table + i * 16L + 12, 0);
-            int c = PciConfig.Read(bdf[d], msixCap[d] + 2, 2);
-            PciConfig.Write(bdf[d], msixCap[d] + 2, 2, (c | MsixEnable) & ~MsixMaskAll);
+            int c = PciConfig.Read(d.Bdf, d.MsixCap + 2, 2);
+            PciConfig.Write(d.Bdf, d.MsixCap + 2, 2, (c | MsixEnable) & ~MsixMaskAll);
         }
         KLock.Release(KLock.Dev, f);
         if (table == 0 || v < 0)
@@ -1008,7 +972,8 @@ public static class PCI
             MSI.TestOnly(-1);
             return 0;
         }
-        if (ValidDev(d2) == 0 || Owns(self, d1) == 0 || Owns(self, d2) == 0)
+        PciDevice? first = Owned(self, d1);
+        if (first == null || Owned(self, d2) == null)
             return Capability.Fail(Capability.EPERM);
         int f = KLock.Acquire(KLock.Dev);
         int v = MSI.Find(d1, 0);
@@ -1016,7 +981,7 @@ public static class PCI
         {
             MSI.TestOnly(v);
             MSI.TestRaise(v);
-            MsiOff(d1, 0);
+            MsiOff(first, 0);
         }
         KLock.Release(KLock.Dev, f);
         if (v < 0)
@@ -1045,16 +1010,16 @@ public static class PCI
     private static int OwnsAny(int self)
     {
         int i = 0;
-        while (i < count)
+        while (i < Count())
         {
-            if (owner[i] == self)
+            if (devices![i].Owner == self)
                 return 1;
             i = i + 1;
         }
         return 0;
     }
 
-    private static int DmaAlloc(int self, int bytes, int align, int limitMb)
+    private static long DmaAlloc(int self, int bytes, int align, int limitMb)
     {
         if (bytes <= 0 || bytes > MaxDmaBytes)
             return Capability.Fail(Capability.EINVAL);
@@ -1066,7 +1031,7 @@ public static class PCI
             limitMb = 4096;
         int f = KLock.Acquire(KLock.Dev);
         ReclaimLocked();
-        int r;
+        long r;
         int s = -1;
         int i = 0;
         while (i < MaxDma && s < 0)
@@ -1113,7 +1078,7 @@ public static class PCI
         return r;
     }
 
-    private static long PhysOfDma(int self, int addr)
+    private static long PhysOfDma(int self, long addr)
     {
         int i = 0;
         while (i < MaxDma)
@@ -1189,12 +1154,13 @@ public static class PCI
     // 1 iff a device self owns still has bus mastering on. Under KLock.Dev.
     private static int MastersAny(int self)
     {
-        int d = 0;
-        while (d < count)
+        int i = 0;
+        while (i < Count())
         {
-            if (owner[d] == self && (stuck[d] != 0 || (PciConfig.Read(bdf[d], 0x04, 2) & CmdMaster) != 0))
+            PciDevice d = devices![i];
+            if (d.Owner == self && (d.Stuck != 0 || (PciConfig.Read(d.Bdf, 0x04, 2) & CmdMaster) != 0))
                 return 1;
-            d = d + 1;
+            i = i + 1;
         }
         return 0;
     }
@@ -1204,7 +1170,7 @@ public static class PCI
     /// mastering on (clear it with DEV_COMMAND, or DEV_RELEASE the device).
     /// The buffer is unmapped at once; its frames are quarantined
     /// QuarantineMs before the allocator gets them back.</summary>
-    private static int DmaFree(int self, int addr)
+    private static int DmaFree(int self, long addr)
     {
         int f = KLock.Acquire(KLock.Dev);
         ReclaimLocked();
@@ -1243,9 +1209,9 @@ public static class PCI
     // owner, register mappings revoked. Under KLock.Dev. 1 iff the stop is
     // confirmed: the command register read back (a non-posted read - the
     // write reached the device) has bus mastering off.
-    private static int QuiesceLocked(int d)
+    private static int QuiesceLocked(PciDevice d)
     {
-        int b = bdf[d];
+        int b = d.Bdf;
         int cmd = PciConfig.Read(b, 0x04, 2);
         PciConfig.Write(b, 0x04, 2, (cmd & ~CmdOwnerBits) | CmdIntxOff);
         int back = PciConfig.Read(b, 0x04, 2);
@@ -1257,32 +1223,33 @@ public static class PCI
         }
         // remembered until a later stop is confirmed: Release / Assign refuse,
         // MastersAny counts it, its owner's DMA is lost on exit
-        stuck[d] = stopped == 0 ? 1 : 0;
+        d.Stuck = stopped == 0 ? 1 : 0;
         if (stopped == 0)
-            Say("PCI: device {0} did not stop bus mastering (command {1})", d, back);
-        int o = owner[d];
+            Say("PCI: device {0} did not stop bus mastering (command {1})", d.Index, back);
+        int o = d.Owner;
         MsiOff(d, stopped);
         int i = 0;
         while (i < Bars)
         {
-            int slot = d * Bars + i;
-            if (barMapped[slot] != 0)
+            PciBar bar = d.Bar[i];
+            if (bar.Mapped != 0)
             {
-                VMA.UnmapDeviceRange(o, barMapped[slot]);
-                barMapped[slot] = 0;
+                VMA.UnmapDeviceRange(o, bar.Mapped);
+                bar.Mapped = 0;
             }
             i = i + 1;
         }
         return stopped;
     }
 
-    private static int Release(int self, int d)
+    private static int Release(int self, int index)
     {
+        PciDevice? d = Listed(index);
         int f = KLock.Acquire(KLock.Dev);
         int r = 0;
-        if (ValidDev(d) == 0 || owner[d] < 0)
+        if (d == null || d.Owner < 0)
             r = Capability.Fail(Capability.EINVAL);
-        else if (owner[d] != self && IsManager(self) == 0)
+        else if (d.Owner != self && IsManager(self) == 0)
             r = Capability.Fail(Capability.EPERM);
         else if (QuiesceLocked(d) == 0)
         {
@@ -1291,7 +1258,7 @@ public static class PCI
             r = Capability.Fail(Capability.EIO);
         }
         else
-            owner[d] = -1;
+            d.Owner = -1;
         KLock.Release(KLock.Dev, f);
         return r;
     }
@@ -1301,7 +1268,7 @@ public static class PCI
     /// round. A thread of a process (pid != its owner entry) changes nothing.</summary>
     public static void ForgetProcess(int pid)
     {
-        if (bdf == null)
+        if (devices == null)
             return;
         int f = KLock.Acquire(KLock.Dev);
         if (managerPid == pid)
@@ -1311,18 +1278,19 @@ public static class PCI
         if (netSaved == pid)
             netSaved = -1;
         int stopped = 1;
-        int d = 0;
-        while (d < count)
+        int i = 0;
+        while (i < devices.Count)
         {
-            if (owner[d] == pid)
+            PciDevice d = devices[i];
+            if (d.Owner == pid)
             {
                 if (QuiesceLocked(d) == 0)
                     stopped = 0;
-                owner[d] = -1;
+                d.Owner = -1;
             }
-            d = d + 1;
+            i = i + 1;
         }
-        int i = 0;
+        i = 0;
         while (i < MaxDma)
         {
             if (dmaOwner[i] == pid)
@@ -1338,14 +1306,20 @@ public static class PCI
     /// checker, VMA).</summary>
     public static int IsDevicePhys(long phys)
     {
-        if (bdf == null)
+        if (devices == null)
             return 0;
         int i = 0;
-        while (i < count * Bars)
+        while (i < devices.Count)
         {
-            int k = barKind[i];
-            if ((k == KindMem32 || k == KindMem64) && phys >= barBase[i] && phys < barBase[i] + barSize[i])
-                return 1;
+            PciBar[] bars = devices[i].Bar;
+            int k = 0;
+            while (k < Bars)
+            {
+                PciBar b = bars[k];
+                if ((b.Kind == KindMem32 || b.Kind == KindMem64) && phys >= b.Base && phys < b.Base + b.Size)
+                    return 1;
+                k = k + 1;
+            }
             i = i + 1;
         }
         i = 0;
@@ -1360,10 +1334,10 @@ public static class PCI
 
     // ---- DEV_INFO ----
 
-    private static int Info(int d, int what, int i, int self)
+    private static int Info(int index, int what, int i, int self)
     {
         if (what == 9)
-            return count;
+            return Count();
         if (what == 11)
             return Process.UserPidOfSlot(managerPid);
         if (what == 14)
@@ -1405,26 +1379,27 @@ public static class PCI
                 return Capability.Fail(Capability.EPERM);
             return Process.FindByPid(i);
         }
-        if (ValidDev(d) == 0)
+        PciDevice? d = Listed(index);
+        if (d == null)
             return Capability.Fail(Capability.EINVAL);
         if (what == 0)
-            return bdf[d];
+            return d.Bdf;
         if (what == 1)
-            return ids[d];
+            return d.Id;
         if (what == 2)
         {
-            if (owner[d] >= 0 && Live(owner[d]) == 0)
+            if (d.Owner >= 0 && Live(d.Owner) == 0)
                 return -1;
-            return Process.UserPidOfSlot(owner[d]);       // user space names processes by Pid
+            return Process.UserPidOfSlot(d.Owner);       // user space names processes by Pid
         }
         if (what == 3)
-            return -1;                          // its line (INTx): never used (2026-12-02)
+            return -1;                          // its line (INTx): never used
         if (what == 19)
-            return stuck[d];                    // its last stop was not confirmed
+            return d.Stuck;                    // its last stop was not confirmed
         if (what == 13)
         {
             // its driver is up: it took the device's interrupt (the last step of a driver's start)
-            if (MSI.CountOf(d) != 0)
+            if (MSI.CountOf(d.Index) != 0)
                 return 1;
             return 0;
         }
@@ -1437,7 +1412,7 @@ public static class PCI
             if (Capability.Has(self, Capability.CAP_SYS_ADMIN) == 0)
                 return Capability.Fail(Capability.EPERM);
             if (what == 33)
-                return FirmwareTest(self, d, i);
+                return FirmwareTest(self, index, i);
             if (what == 34)
             {
                 // the next (i & 255) "messages off" are not confirmed; + 256: the
@@ -1449,7 +1424,7 @@ public static class PCI
             if (what == 35)
             {
                 // MSI-X entry i's vector control (bit 0: masked), -1 none
-                long t = msixOk[d] != 0 && i >= 0 && i < msixCount[d] ? MsixArea(d, 4, msixCount[d] * 16) : 0;
+                long t = d.MsixOk != 0 && i >= 0 && i < d.MsixCount ? MsixArea(d, 4, d.MsixCount * 16) : 0;
                 return t == 0 ? -1 : Memory.ReadU32(t + i * 16L + 12);
             }
             return MSI.TestUnlose();
@@ -1459,7 +1434,7 @@ public static class PCI
             if (Capability.Has(self, Capability.CAP_SYS_ADMIN) == 0)
                 return Capability.Fail(Capability.EPERM);
             if (what == 30)
-                return ReuseTest(self, d, i);
+                return ReuseTest(self, index, i);
             if (what == 32)
             {
                 // i > 0: the CPU of message 0 of d takes no interrupt for i ms (1 =
@@ -1467,9 +1442,9 @@ public static class PCI
                 // deaf now, + 1
                 if (i <= 0)
                     return SMP.DeafCpu();
-                if (i > 500 || MSI.DeviceInfo(d, 0, 1) <= 0)
+                if (i > 500 || MSI.DeviceInfo(d.Index, 0, 1) <= 0)
                     return 0;
-                return SMP.Post(MSI.DeviceInfo(d, 0, 1), SMP.WorkDeaf, i);
+                return SMP.Post(MSI.DeviceInfo(d.Index, 0, 1), SMP.WorkDeaf, i);
             }
             msiFailLeft = i < 0 ? 0 : i;
             return 0;
@@ -1481,25 +1456,65 @@ public static class PCI
                 return Capability.Fail(Capability.EPERM);
             if (i < 0 || (i & 3) != 0)
                 return Capability.Fail(Capability.EINVAL);
-            return PciConfig.Read32(bdf[d], i);
+            return PciConfig.Read32(d.Bdf, i);
         }
         if (what >= 25 && what <= 27)
-            return MSI.DeviceInfo(d, i, what - 25); // message i: its vector, its CPU, interrupts taken
+            return MSI.DeviceInfo(d.Index, i, what - 25); // message i: its vector, its CPU, interrupts taken
         if (what == 10)
-            return (PciConfig.Read32(bdf[d], 0x08) >> 8) & 0xFFFFFF;
+            return (PciConfig.Read32(d.Bdf, 0x08) >> 8) & 0xFFFFFF;
         if (i < 0 || i >= Bars)
             return Capability.Fail(Capability.EINVAL);
-        int slot = d * Bars + i;
+        PciBar bar = d.Bar[i];
         if (what == 4)
-            return (int)barBase[slot];
+            return (int)bar.Base;
         if (what == 5)
-            return (int)(barBase[slot] >> 32);
+            return (int)(bar.Base >> 32);
         if (what == 6)
-            return (int)barSize[slot];
+            return (int)bar.Size;
         if (what == 7)
-            return (int)(barSize[slot] >> 32);
+            return (int)(bar.Size >> 32);
         if (what == 8)
-            return barKind[slot];
+            return bar.Kind;
         return Capability.Fail(Capability.EINVAL);
     }
+}
+
+/// <summary>One PCI function the kernel listed (PCI.Add): what it found out itself,
+/// and who owns it. Changed under KLock.Dev.</summary>
+internal sealed class PciDevice
+{
+    public readonly int Index;               // its number in SYS_DEV, its place in the list
+    public readonly int Bdf;
+    public readonly int Id;                  // vendor | device << 16
+    public readonly PciBar[] Bar;            // PCI.Bars of them
+    public int Owner = -1;                   // its owner's process slot, -1 free
+    public int Stuck;                        // 1 = its last stop was not confirmed (QuiesceLocked): it may still master the bus
+    public int MsiCap;                       // the MSI capability's offset, 0 none
+    public int MsixCap;                      // the MSI-X capability's, 0 none
+    public int MsixCount;                    // its table's entries
+    public int MsixOk;                       // 1 = its table and pending bits are where the kernel can program them
+    public int MsgOn;                        // 1 = its messages were not confirmed off (MsiOff)
+
+    public PciDevice(int index, int bdf, int id)
+    {
+        Index = index;
+        Bdf = bdf;
+        Id = id;
+        Bar = new PciBar[PCI.Bars];
+        int i = 0;
+        while (i < PCI.Bars)
+        {
+            Bar[i] = new PciBar();
+            i = i + 1;
+        }
+    }
+}
+
+/// <summary>A base address register, as the kernel sized it.</summary>
+internal sealed class PciBar
+{
+    public int Kind;                         // PCI.KindNone, KindMem32, ...
+    public long Base;
+    public long Size;
+    public long Mapped;                      // the owner's address of the mapping, 0 = none
 }

@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 /// <summary>
@@ -8,17 +9,11 @@ namespace M12.Kernel;
 /// </summary>
 public static partial class Process
 {
-    private static unsafe void DiagPut(string s)
+    // (ASCII)
+    private static void DiagPut(string s)
     {
-        fixed (char* p = s)
-        {
-            byte* b = (byte*)p;                     // kernel strings: NUL-terminated bytes (Terminal.PutString)
-            while (*b != 0)
-            {
-                DiagChar(*b);
-                b++;
-            }
-        }
+        for (int i = 0; i < s.Length; i++)
+            DiagChar(s[i]);
     }
 
     private static void DiagChar(int c)
@@ -41,9 +36,15 @@ public static partial class Process
         DiagChar((int)('0' + v % 10));
     }
 
-    /// <summary>isr.asm vector 2.</summary>
-    public static void DiagNmi()
+    /// <summary>isr.asm vector 2: where it found this CPU (RIP, RBP, CS).
+    /// Lockup's question, else the dump - an NMI nobody here sent is QEMU's
+    /// monitor's, or on a real computer a hardware error (counted: PanicScreen
+    /// says so).</summary>
+    public static void DiagNmi(long rip, long rbp, long cs)
     {
+        if (Lockup.OnNmi(rip, rbp, cs) != 0)
+            return;
+        Lockup.StrayNmis = Lockup.StrayNmis + 1;
         if (SMP.CurrentCpu() != 0)
             return;
         DiagPut("\n=== NMI dump: slot pid state where level runningOn waitReason waitObject waitTarget sleepUntil fs state/kind/num/cancel/exitPending/known\n");

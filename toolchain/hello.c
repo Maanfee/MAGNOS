@@ -242,7 +242,7 @@ int main(int argc, char **argv)
 
     /* ---- 14-18: memory ---- */
     errno = 0;
-    void *shm14 = mmap(NULL, 4096, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);   /* real since 2026-10-18 (test cmap) */
+    void *shm14 = mmap(NULL, 4096, PROT_READ, MAP_SHARED | MAP_ANONYMOUS, -1, 0);   /* real (test cmap) */
     CHECK(14, shm14 != MAP_FAILED && munmap(shm14, 4096) == 0);
     errno = 0;
     CHECK(14, mmap(NULL, 4096, PROT_READ, MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == EINVAL);

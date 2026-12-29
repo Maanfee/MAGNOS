@@ -3,9 +3,9 @@
 // do itself:
 //   * interrupts      - none here: devices interrupt by message (MSI / MSI-X,
 //                       Core/PCI.cs, X64/SMP/MSI.cs) - no line is bound by
-//                       anyone (2026-12-02).
+//                       anyone.
 //   * port I/O        - SYS_IOPORT, CAP_SYS_RAWIO, allow-listed ports only;
-//                       no port is allow-listed any more (2026-12-09).
+//                       no port is allow-listed any more.
 //   * device memory   - SYS_MAP_DEVICE (VMA.MapDevice): the graphics
 //                       framebuffer; the console's text page: SYS_CONSOLE
 //                       CON_TEXT_PAGE.
@@ -23,7 +23,9 @@
 // Users: fb.elf (os/M12.User/Drivers/Framebuffer.cs: screen, console
 // owner) and keyboard.elf (os/M12.User/Drivers/Keyboard.cs: the USB keyboard's
 // class driver; the controller is xhci.elf, Drivers/xHCI.cs, through SYS_DEV).
+
 namespace M12.Kernel;
+using X64 = M12.Arch.Common.X64;
 
 public static class UserDriver
 {
@@ -121,8 +123,8 @@ public static class UserDriver
     // ---- IRQs ----
 
     /// <summary>SYS_IRQ_BIND: no line is user-ownable. The ISA lines went with
-    /// the PS/2 keyboard (2026-11-23); the PCI lines (INTx, DEV_IRQ_BIND) went
-    /// on 2026-12-02 - devices interrupt by message only (MSI / MSI-X, Core/PCI.cs),
+    /// the PS/2 keyboard; the PCI lines (INTx, DEV_IRQ_BIND) are never used:
+    /// devices interrupt by message only (MSI / MSI-X, Core/PCI.cs),
     /// else they are polled. EINVAL.</summary>
     public static int IrqBind(int irq)
     {
@@ -133,8 +135,8 @@ public static class UserDriver
 
     // No port is user-accessible any more: the last ones, the VGA CRTC
     // (0x3D4 / 0x3D5, the text-mode cursor) and DAC (0x3C8 / 0x3C9, the
-    // text-mode palette), went with VGA text mode (2026-12-09, 1.2.0 step 4);
-    // the keyboard's with PS/2 (2026-11-23), the disk's with ATA (2026-11-22).
+    // text-mode palette), went with VGA text mode;
+    // the keyboard's with PS/2, the disk's with ATA.
     // SYS_IOPORT stays: EPERM for every port.
     private static int PortAllowed(int port)
     {
@@ -182,7 +184,7 @@ public static class UserDriver
     /// backpressure); with no console yet (early boot) excess bytes are
     /// dropped instead, so nothing can wait forever on a missing reader.
     /// </summary>
-    public static int WriteUserString(int ptr)
+    public static int WriteUserString(long ptr)
     {
         int flags = X64.SaveFlagsAndCli();
         int n = 0;
@@ -241,7 +243,7 @@ public static class UserDriver
         X64.RestoreFlags(flags);
     }
 
-    public static int Console(int op, int a2, int a3)
+    public static long Console(int op, int a2, int a3, long a2w)
     {
         int self = Process.GetCurrentId();
         if (op == CON_INFO_GET)
@@ -276,12 +278,18 @@ public static class UserDriver
             long size = (long)Multiboot.FbPitch * Multiboot.FbHeight;
             if (TextPage.Graphics == 0 || a2 < 0 || (a2 & 3) != 0 || a2 + 4L > size)
                 return Capability.Fail(Capability.EINVAL);
-            return Memory.ReadU32(Multiboot.FbAddr + a2);
+            // through the kernel's own page tables: a framebuffer below 1 GB
+            // lies inside the caller's user windows (`test fb`
+            // on one at 0x3E7DD000 stopped the kernel)
+            long was = Process.EnterKernelTables();
+            int px = Memory.ReadU32(Multiboot.FbAddr + a2);
+            Process.LeaveKernelTables(was);
+            return px;
         }
         // everything else is the console driver's own business
         if (Capability.Has(self, Capability.CAP_SYS_RAWIO) == 0)
             return Capability.Fail(Capability.EPERM);
-        // The text page into the caller (2026-12-10; the screen driver maps it
+        // The text page into the caller (the screen driver maps it
         // before it registers): a PROT_DEVICE row - never freed, not inherited
         // by fork (VmaDevice.cs). Its user address.
         if (op == M12.Abi.SyscallABI.CON_TEXT_PAGE)
@@ -307,7 +315,7 @@ public static class UserDriver
         if (self + 1 != consoleOwnerP1)
             return Capability.Fail(Capability.EPERM);
         if (op == CON_READ)
-            return Drain(a2, a3);
+            return Drain(a2w, a3);                // the buffer whole (Heap.Alloc: the high window)
         if (op == CON_INFO_SET)
         {
             if (a2 < 0 || a2 >= INFO_COUNT)
@@ -318,7 +326,7 @@ public static class UserDriver
         return Capability.Fail(Capability.EINVAL);
     }
 
-    private static int Drain(int buf, int max)
+    private static int Drain(long buf, int max)
     {
         if (max <= 0)
             return 0;

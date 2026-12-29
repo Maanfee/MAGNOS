@@ -9,6 +9,9 @@
         namespace M12.Abi;
         public static class <IncFileName> { public const int <NAME> = <value>; ... }
 
+    (a value that does not fit an int - a number past int.MaxValue, or an
+    expression using such a name - is a `public const long`)
+
     so C# code writes M12.Abi.SyscallABI.SYS_WRITE, M12.Abi.KernelConstants.
     MAX_PROCESSES, ... and can never hold a second copy of a number.
     Format rules for the .inc files: abi/README.md.
@@ -50,6 +53,7 @@
             string path = item.GetMetadata("FullPath");
             string cls = Path.GetFileNameWithoutExtension(path);
             var known = new HashSet<string>();
+            var longs = new HashSet<string>();
             var pendingDoc = new List<string>();
             sb.Append("\n/// <summary>abi/" + Path.GetFileName(path) + "</summary>\n");
             sb.Append("public static class " + cls + "\n{\n");
@@ -108,7 +112,20 @@
                     sb.Append(System.Security.SecurityElement.Escape(string.Join(" ", pendingDoc)));
                     sb.Append("</summary>\n");
                 }
-                sb.Append("    public const int " + name + " = " + value + ";\n");
+                bool isLong = false;
+                foreach (Match lit in Regex.Matches(value, @"\b0[xX][0-9A-Fa-f]+\b|\b[0-9]+\b"))
+                {
+                    string t = lit.Value;
+                    ulong v = t.StartsWith("0x") || t.StartsWith("0X") ? Convert.ToUInt64(t.Substring(2), 16) : ulong.Parse(t);
+                    if (v > int.MaxValue)
+                        isLong = true;
+                }
+                foreach (Match id in ident.Matches(names))
+                    if (longs.Contains(id.Value))
+                        isLong = true;
+                sb.Append("    public const " + (isLong ? "long " : "int ") + name + " = " + value + ";\n");
+                if (isLong)
+                    longs.Add(name);
                 known.Add(name);
                 pendingDoc.Clear();
             }

@@ -1,6 +1,5 @@
 // The console's text page: its Cols x Rows cells (the
-// kernel side of the screen; Core/VGA.cs, class VGA, before 2026-12-10 - the
-// name was left from VGA text mode).
+// kernel side of the screen).
 //
 // This is the LOWEST output layer: raw cell writes, scrolling, colour
 // attribute and the cursor. It knows nothing about numbers,
@@ -12,18 +11,22 @@
 // None of these primitives lock: Terminal serializes every public call
 // (cli/restore around the whole operation) and is the only caller.
 //
-// There is no VGA hardware behind it (no text mode since 2026-12-09, UEFI only
-// since 2026-12-10), and the kernel draws no glyphs: the cells go to the text
+// There is no VGA hardware behind it (no text mode, UEFI
+// only), and the kernel draws no glyphs (but its last message when it
+// stops: Core/PanicScreen.cs): the cells go to the text
 // page (TextBase: Boot/multiboot_ptr.asm, in the kernel image), the cursor
 // into its tail (CON_TEXT_CURSOR); DRV/FB.ELF maps that page (SYS_CONSOLE
 // CON_TEXT_PAGE) and draws it into the graphics framebuffer (Multiboot2 tag
 // 8) - the boot's text included. No graphics framebuffer: nobody draws them
 // (the console on COM1). CON_PEEK reads them.
+using M12.Compiler.Core;
+
 namespace M12.Kernel;
+using X64 = M12.Arch.Common.X64;
 
 public unsafe static class TextPage
 {
-    /// <summary>The grid (2026-12-10, 1.2.0 - 80x25 constants before): set
+    /// <summary>The grid (80x25 constants before): set
     /// once by Initialize from the framebuffer (GridFor), never changed after
     /// - SYS_CONSOLE CONINFO_WIDTH / HEIGHT, TIOCGWINSZ.</summary>
     public static int Cols;
@@ -40,8 +43,8 @@ public unsafe static class TextPage
     private static byte foregroundColor;
 
     // intrinsics (Boot/multiboot_ptr.asm)
-    public static int AsmTextPage() { return 0; }
-    public static void AsmSetPanicText(long textBase) { }
+    [Native(TargetArchitecture.X64, "m12_text_page_base")]
+    public static extern int AsmTextPage();
 
     /// <summary>1 if phys is in the boot framebuffer (a graphics one) - a
     /// window SYS_MAP_DEVICE may hand to the console driver.</summary>
@@ -58,10 +61,9 @@ public unsafe static class TextPage
         Multiboot.ScanFramebuffer();
         Graphics = 0;
         TextBase = AsmTextPage();
-        AsmSetPanicText(TextBase);
         // what the screen driver can draw on (Drivers/Framebuffer.cs GfxInit): direct
         // RGB at 16, 24 or 32 bits a pixel, its lines whole - indexed colour was taken
-        // as graphics here before (2026-12-10 review) while the driver drew nothing,
+        // as graphics here before while the driver drew nothing,
         // and the framebuffer's pages were still made uncached and mappable for it
         int fbBpp = Multiboot.FbBpp;
         if (Multiboot.FbType == M12.Abi.SyscallABI.FB_TYPE_RGB && (fbBpp == 16 || fbBpp == 24 || fbBpp == 32)
@@ -71,6 +73,7 @@ public unsafe static class TextPage
             Graphics = 1;
         }
         GridFor(Multiboot.FbWidth, Multiboot.FbHeight);
+        PanicScreen.Initialize();
         backgroundColor = (byte)SystemColor.Blue;
         foregroundColor = (byte)SystemColor.White;
 

@@ -112,7 +112,7 @@ static void pump_rx(void)
             uint32_t h = rxr->head;
             memcpy(nd_slot(rxr, h), data, (size_t)len);
             rxr->len[h % ND_SLOTS] = (uint32_t)len;
-            __asm__ volatile("" ::: "memory");   /* the frame before the head (x86: stores in order) */
+            __asm__ volatile("" ::: "memory");   /* the frame before the head (x64: stores in order) */
             rxr->head = h + 1;
             rxr->rx_frames++;
             published = 1;

@@ -7,7 +7,9 @@
 // forced on, whatever the current settings, and restores both afterwards. A failing case is followed
 // by a red " FAIL". Returns the number of failing cases (0 = pass).
 // Clear() is the one API not exercised - it would wipe the screen.
+
 namespace M12.Kernel;
+using X64 = M12.Arch.Common.X64;
 
 public unsafe static partial class Terminal
 {
@@ -33,20 +35,14 @@ public unsafe static partial class Terminal
         int bad = 0;
         int col = markCol;
         int row = markRow;
-        fixed (char* pe = expected)
+        for (int i = 0; i < expected.Length; i++)
         {
-            byte* e = (byte*)pe;
-            int i = 0;
-            while (e[i] != 0)
-            {
-                int cell = TextPage.ReadCell(col, row);
-                if ((cell & 255) != e[i])
-                    bad = 1;
-                if (((cell >> 8) & 15) != expectColor || ((cell >> 12) & 15) != expectBg)
-                    bad = 1;
-                col = col + 1;
-                i = i + 1;
-            }
+            int cell = TextPage.ReadCell(col, row);
+            if ((cell & 255) != expected[i])
+                bad = 1;
+            if (((cell >> 8) & 15) != expectColor || ((cell >> 12) & 15) != expectBg)
+                bad = 1;
+            col = col + 1;
         }
         if (TextPage.CursorLeft() != col || TextPage.CursorTop() != row)
             bad = 1;

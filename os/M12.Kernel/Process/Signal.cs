@@ -59,7 +59,7 @@ public static class Signal
     /// <summary>Bits that can never be blocked.</summary>
     public const int UNBLOCKABLE = (1 << SIGKILL) | (1 << SIGSTOP);
 
-    private static int[] Handler;     // [pid * MAX_SIGNALS + sig]
+    private static long[] Handler;    // [pid * MAX_SIGNALS + sig]; 64 bits: a LAL handler in mmapped code (step 4.10)
     private static int[] Flags;       // sa_flags
     private static int[] HandlerMask; // sa_mask
     // LAL (Linux) actions, ProcessLal.cs: LalSet = 1 marks a handler
@@ -85,38 +85,61 @@ public static class Signal
     }
 
     /// <summary>The slots grew to cap (Process.GrowSlots; at boot: from none):
-    /// every table follows, the new slots with nothing installed or pending.</summary>
-    public static void Grow(int cap)
+    /// every table follows, the new slots with nothing installed or pending.
+    /// 1 = grown; 0 = no memory, nothing changed.</summary>
+    public static int Grow(int cap)
     {
         int old = 0;
         if (Handler != null)
             old = Blocked.Length;
         int total = cap * MAX_SIGNALS;
-        Handler = Process.GrowInts(Handler, total);
-        Flags = Process.GrowInts(Flags, total);
-        HandlerMask = Process.GrowInts(HandlerMask, total);
-        LalSet = Process.GrowInts(LalSet, total);
-        LalFlags = Process.GrowLongs(LalFlags, total);
-        LalRestorer = Process.GrowLongs(LalRestorer, total);
-        InfoCode = Process.GrowInts(InfoCode, total);
-        InfoPid = Process.GrowInts(InfoPid, total);
-        InfoUid = Process.GrowInts(InfoUid, total);
-        InfoStatus = Process.GrowInts(InfoStatus, total);
-        Blocked = Process.GrowInts(Blocked, cap);
-        Pending = Process.GrowInts(Pending, cap);
-        Shared = Process.GrowInts(Shared, cap);
-        SharedCode = Process.GrowInts(SharedCode, total);
-        SharedPid = Process.GrowInts(SharedPid, total);
-        SharedUid = Process.GrowInts(SharedUid, total);
-        SharedStatus = Process.GrowInts(SharedStatus, total);
-        SuspendMask = Process.GrowInts(SuspendMask, cap);
-        Suspended = Process.GrowInts(Suspended, cap);
+        long[] nHandler = Process.GrowLongs(Handler, total);
+        int[] nFlags = Process.GrowInts(Flags, total);
+        int[] nHandlerMask = Process.GrowInts(HandlerMask, total);
+        int[] nLalSet = Process.GrowInts(LalSet, total);
+        long[] nLalFlags = Process.GrowLongs(LalFlags, total);
+        long[] nLalRestorer = Process.GrowLongs(LalRestorer, total);
+        int[] nInfoCode = Process.GrowInts(InfoCode, total);
+        int[] nInfoPid = Process.GrowInts(InfoPid, total);
+        int[] nInfoUid = Process.GrowInts(InfoUid, total);
+        int[] nInfoStatus = Process.GrowInts(InfoStatus, total);
+        int[] nBlocked = Process.GrowInts(Blocked, cap);
+        int[] nPending = Process.GrowInts(Pending, cap);
+        int[] nShared = Process.GrowInts(Shared, cap);
+        int[] nSharedCode = Process.GrowInts(SharedCode, total);
+        int[] nSharedPid = Process.GrowInts(SharedPid, total);
+        int[] nSharedUid = Process.GrowInts(SharedUid, total);
+        int[] nSharedStatus = Process.GrowInts(SharedStatus, total);
+        int[] nSuspendMask = Process.GrowInts(SuspendMask, cap);
+        int[] nSuspended = Process.GrowInts(Suspended, cap);
+        if (nHandler == null || nFlags == null || nHandlerMask == null || nLalSet == null || nLalFlags == null || nLalRestorer == null || nInfoCode == null || nInfoPid == null || nInfoUid == null || nInfoStatus == null || nBlocked == null || nPending == null || nShared == null || nSharedCode == null || nSharedPid == null || nSharedUid == null || nSharedStatus == null || nSuspendMask == null || nSuspended == null)
+            return 0;                       // no memory: every table as it was
+        Handler = nHandler;
+        Flags = nFlags;
+        HandlerMask = nHandlerMask;
+        LalSet = nLalSet;
+        LalFlags = nLalFlags;
+        LalRestorer = nLalRestorer;
+        InfoCode = nInfoCode;
+        InfoPid = nInfoPid;
+        InfoUid = nInfoUid;
+        InfoStatus = nInfoStatus;
+        Blocked = nBlocked;
+        Pending = nPending;
+        Shared = nShared;
+        SharedCode = nSharedCode;
+        SharedPid = nSharedPid;
+        SharedUid = nSharedUid;
+        SharedStatus = nSharedStatus;
+        SuspendMask = nSuspendMask;
+        Suspended = nSuspended;
         int p = old;
         while (p < cap)
         {
             ResetAllForProcess(p);
             p = p + 1;
         }
+        return 1;
     }
 
     // The actions (handler, flags, sa_mask, the LAL extras) belong to the
@@ -176,7 +199,7 @@ public static class Signal
         return 1;
     }
 
-    public static int GetHandler(int pid, int sig)
+    public static long GetHandler(int pid, int sig)
     {
         return Handler[SlotIndex(pid, sig)];
     }
@@ -192,7 +215,7 @@ public static class Signal
 
     /// <summary>signal()/sigaction(): disposition, flags and sa_mask
     /// together (signal() passes 0, 0).</summary>
-    public static void SetAction(int pid, int sig, int handler, int flags, int mask)
+    public static void SetAction(int pid, int sig, long handler, int flags, int mask)
     {
         int i = SlotIndex(pid, sig);
         Handler[i] = handler;
@@ -251,7 +274,7 @@ public static class Signal
 
     public static int HasRealHandler(int pid, int sig)
     {
-        int h = GetHandler(pid, sig);
+        long h = GetHandler(pid, sig);
         if (h == SIG_DFL || h == SIG_IGN)
             return 0;
         return 1;

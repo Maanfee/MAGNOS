@@ -1,5 +1,5 @@
 namespace M12.CompilerTests;
-// Platform.CoreLib.IntMap<T> (lib/Platform.CoreLib/IntMap.cs) - M12's
+// M12.CoreLib.IntMap<T> (lib/M12.CoreLib/IntMap.cs) - M12's
 // int-keyed map, the kernel's Pid -> process index. The same source runs on
 // the host CLR (the oracle) and, compiled by M12AOT, in M12 (`test compiler`).
 // Groups:
@@ -41,7 +41,7 @@ public static class IntMapTest
 
     private static void Basics()
     {
-        Platform.CoreLib.IntMap<int> m = new Platform.CoreLib.IntMap<int>();
+        M12.CoreLib.IntMap<int> m = new M12.CoreLib.IntMap<int>();
         Check(100, 0, m.Count);
         Check(101, 0, m.Get(7));                          // missing: default
         Check(102, 0, B(m.ContainsKey(7)));
@@ -61,7 +61,7 @@ public static class IntMapTest
 
     private static void Growth()
     {
-        Platform.CoreLib.IntMap<int> m = new Platform.CoreLib.IntMap<int>(4);
+        M12.CoreLib.IntMap<int> m = new M12.CoreLib.IntMap<int>(4);
         int i = 0;
         while (i < 5000)
         {
@@ -90,7 +90,7 @@ public static class IntMapTest
 
     private static void Removal()
     {
-        Platform.CoreLib.IntMap<int> m = new Platform.CoreLib.IntMap<int>();
+        M12.CoreLib.IntMap<int> m = new M12.CoreLib.IntMap<int>();
         int i = 0;
         while (i < 100)
         {
@@ -121,7 +121,7 @@ public static class IntMapTest
 
     private static void References()
     {
-        Platform.CoreLib.IntMap<GNode> m = new Platform.CoreLib.IntMap<GNode>();
+        M12.CoreLib.IntMap<GNode> m = new M12.CoreLib.IntMap<GNode>();
         GNode a = new GNode(11);
         GNode b = new GNode(22);
         m.Set(1, a);
@@ -141,7 +141,7 @@ public static class IntMapTest
         int threw = 0;
         try
         {
-            Platform.CoreLib.IntMap<int> m = new Platform.CoreLib.IntMap<int>(-1);
+            M12.CoreLib.IntMap<int> m = new M12.CoreLib.IntMap<int>(-1);
             Check(500, 0, m.Count);
         }
         catch (ArgumentOutOfRangeException)

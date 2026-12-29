@@ -3,8 +3,10 @@
 می‌توان ساخت کامل و قطعی پروژه (کامپایلر، کرنل و فضای کاربر؛ با استفاده از NASM و ld در WSL) را از طریق PowerShell بررسی کرد:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File build\Check-Deterministic.ps1 -Runs 1
+powershell -ExecutionPolicy Bypass -File build\Check-Deterministic.ps1
 ```
+
+این اسکریپت همه‌چیز را دو بار از سورس تمیز می‌سازد و هش همهٔ فایل‌های خروجی را مقایسه می‌کند (حدود 3 دقیقه). با `-Runs 1` فقط یک بار و بدون هش می‌سازد (حدود 80 ثانیه؛ همان که `build/vmtest.sh` به کار می‌برد)، `-Hash` فهرست هش همان یک ساخت را هم می‌نویسد، و `-NoO0` نسخهٔ `-O0` کد کاربر را نمی‌سازد (آن وقت `test opt` اجرا نمی‌شود).
 
 # نصب و راه‌اندازی Magnos در ویندوز
 
@@ -55,7 +57,7 @@ powershell -ExecutionPolicy Bypass -File build\Check-Deterministic.ps1 -Runs 1
    **استفاده از KVM الزامی است.** تنها تایمر Magnos، تایمر TSC-deadline در Local APIC است و QEMU این قابلیت را فقط با KVM ارائه می‌دهد؛ شبیه‌ساز نرم‌افزاری آن، یعنی TCG، از `tsc-deadline` پشتیبانی نمی‌کند. اسکریپت `build/run.sh`، QEMU را با فرمان زیر اجرا می‌کند:
 
    ```bash
-   qemu-system-x86_64 -accel kvm -cpu qemu64,+x2apic,+tsc-deadline,-svm ...
+   qemu-system-x86_64 -accel kvm -cpu qemu64,+x2apic,+tsc-deadline,+invtsc,-svm ...
    ```
 
    یک بار دسترسی کاربر WSL به `/dev/kvm` را برقرار کنید (در محیط WSL):

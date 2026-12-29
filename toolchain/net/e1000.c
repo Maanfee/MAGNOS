@@ -7,8 +7,8 @@
  *     from ICR, and the next event is a new message (QEMU's model: a message for
  *     each enabled cause that becomes pending). No message to be had (an MSI-X
  *     bind refused): polled - a 2 ms timed wait. No line (INTx) is ever used
- *     (2026-12-02): the 82540EM (QEMU's `e1000`, INTx only - no MSI) is not
- *     driven any more.
+ *     ; the 82540EM (QEMU's `e1000`, INTx only - no MSI) is not
+ *     driven.
  * Otherwise (legacy descriptors):
  *   - the device: the one the PCI manager assigned to this process;
  *   - registers: BAR0 mapped uncached, every access through mmio_rd/wr;
@@ -114,10 +114,10 @@ int e1000_msix(void)
 
 static int dma(int bytes, void **va, uint64_t *phys)
 {
-    int a = m12_dev(DEV_DMA_ALLOC, bytes, 4096, 4096);   /* below 4 GB: 64-bit descriptors, any is fine */
+    long a = m12_dev_addr(DEV_DMA_ALLOC, bytes, 4096, 4096);   /* below 4 GB: 64-bit descriptors, any is fine */
     if (a <= 0)
         return -1;
-    *va = (void *)(uintptr_t)(uint32_t)a;
+    *va = (void *)(uintptr_t)a;                      /* whole: the high window */
     *phys = m12_dev_phys();
     return 0;
 }
@@ -141,10 +141,10 @@ int e1000_open(uint8_t mac[6], int *bit)
     }
     if (dev < 0)
         return -1;
-    int r = m12_dev(DEV_MAP_BAR, dev, 0, 0);
+    long r = m12_dev_addr(DEV_MAP_BAR, dev, 0, 0);
     if (r <= 0)
         return -2;
-    regs = (volatile void *)(uintptr_t)(uint32_t)r;
+    regs = (volatile void *)(uintptr_t)r;            /* whole: the high window */
     m12_dev(DEV_COMMAND, dev, 2, 0);                 /* memory decoding; no bus master yet */
 
     /* reset: interrupts off, CTRL.RST self-clears */

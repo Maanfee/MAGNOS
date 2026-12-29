@@ -24,7 +24,7 @@ public static partial class Process
 
     // One 8-byte store into pid's (not current) address space; va is
     // 8-aligned, so it never crosses a page.
-    private static void StackPut(long cr3, int va, long value)
+    private static void StackPut(long cr3, long va, long value)
     {
         long frame = AddressSpace.Translate(cr3, va);
         if (frame != 0)

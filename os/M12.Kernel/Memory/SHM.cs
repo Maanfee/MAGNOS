@@ -61,7 +61,7 @@ namespace M12.Kernel;
 /// </summary>
 public static class SHM
 {
-    public const int MAX_SHM = M12.Abi.KernelConstants.SHM_LIMIT;  // 64 (16 until 2026-11-28): every RPC channel is one
+    public const int MAX_SHM = M12.Abi.KernelConstants.SHM_LIMIT;  // 64: every RPC channel is one
     public const int MAX_SHM_PAGES = 16; // 64KB cap per object (MAX_SHM_PAGES*FrameSize == AddressSpace.ShmSlotSize)
 
     // A handle is (generation << HandleIdBits) | id: 6 bits for id (up to
@@ -307,7 +307,7 @@ public static class SHM
     /// on any failure (bad/destroyed/stale handle, or targetPid's attach
     /// table already full).
     /// </summary>
-    public static int MapInto(int handle, int targetPid, long targetCr3)
+    public static long MapInto(int handle, int targetPid, long targetCr3)   // the address whole: the window is high
     {
         int id = HandleId(handle);
         if (id < 0 || id >= MAX_SHM || ShmTable[id].ShmUsed == 0)
@@ -345,7 +345,7 @@ public static class SHM
         if (slot < 0)
             return -1;
 
-        int vaddr = AddressSpace.ShmBase + slot * AddressSpace.ShmSlotSize;
+        long vaddr = AddressSpace.ShmBase + slot * AddressSpace.ShmSlotSize;
         int pageCount = ShmTable[id].ShmPageCount;
         int flags = Paging.Present | Paging.User | Paging.Writable | Paging.NoExecute;
         int frameBase = id * MAX_SHM_PAGES;
@@ -401,7 +401,7 @@ public static class SHM
         {
             if (AttachedId[baseAttach + i] == id)
             {
-                int vaddr = AddressSpace.ShmBase + i * AddressSpace.ShmSlotSize;
+                long vaddr = AddressSpace.ShmBase + i * AddressSpace.ShmSlotSize;
                 AddressSpace.UnmapRange(Process.GetCr3(space), vaddr, vaddr + AddressSpace.ShmSlotSize);
                 AttachedId[baseAttach + i] = -1;
                 AttachBy[baseAttach + i] = 0;
@@ -437,7 +437,7 @@ public static class SHM
             int id = AttachedId[pb + i];
             if (id >= 0 && ShmTable[id].ShmUsed != 0)
             {
-                int vaddr = AddressSpace.ShmBase + i * AddressSpace.ShmSlotSize;
+                long vaddr = AddressSpace.ShmBase + i * AddressSpace.ShmSlotSize;
                 int frameBase = id * MAX_SHM_PAGES;
                 int j = 0;
                 while (j < ShmTable[id].ShmPageCount)
@@ -487,7 +487,7 @@ public static class SHM
                 int space = k / AddressSpace.ShmMaxAttachPerProc;
                 int i = k - space * AddressSpace.ShmMaxAttachPerProc;
                 int id = AttachedId[k];
-                int vaddr = AddressSpace.ShmBase + i * AddressSpace.ShmSlotSize;
+                long vaddr = AddressSpace.ShmBase + i * AddressSpace.ShmSlotSize;
                 long cr3 = Process.GetCr3(space);
                 if (cr3 != 0)
                     AddressSpace.UnmapRange(cr3, vaddr, vaddr + AddressSpace.ShmSlotSize);

@@ -4,6 +4,9 @@
  * two through the rings of netdrv.h, which this process owns. The PCI
  * manager starts both, names this one the network stack (DEV_NETSTACK) and
  * tells it the driver's pid - again whenever the driver is restarted.
+ * Pid 0: no card, or none with a driver that works. Then there is no
+ * Ethernet interface, only lwIP's loopback: sockets over 127.0.0.1 work,
+ * any other address is ENETUNREACH.
  *
  * One event loop, one wait (SYS_NOTIFY_WAIT with messages): a message
  * (the driver's ND_MSG_WAKE, the manager's ND_MSG_DRIVER, or a control
@@ -77,6 +80,7 @@ static int reported;
 static struct nd_ring *rxr, *txr;      /* receive: we consume; send: we produce */
 static int rx_handle = -1, tx_handle = -1;
 static int driver_pid = -1, manager_pid = -1;
+static int no_card;                    /* the manager said so (pid 0): loopback only */
 static uint32_t link_seen;
 
 u32_t sys_now(void)
@@ -149,8 +153,12 @@ static void rings_to(int pid)
 static int driver_msg(int sender, int msg)
 {
     if (ND_MSG_TAG(msg) == ND_MSG_TAG(ND_MSG_DRIVER)) {
-        if (sender == manager_pid)
-            rings_to(msg & 0xFFFFFF);
+        if (sender == manager_pid) {
+            if ((msg & 0xFFFFFF) == 0)
+                no_card = driver_pid < 0;
+            else
+                rings_to(msg & 0xFFFFFF);
+        }
         return 1;
     }
     return ND_MSG_TAG(msg) == ND_MSG_TAG(ND_MSG_WAKE);
@@ -181,7 +189,7 @@ static err_t linkoutput(struct netif *n, struct pbuf *p)
     }
     uint32_t h = txr->head;
     txr->len[h % ND_SLOTS] = pbuf_copy_partial(p, nd_slot(txr, h), p->tot_len, 0);
-    __asm__ volatile("" ::: "memory");           /* the frame before the head (x86: stores in order) */
+    __asm__ volatile("" ::: "memory");           /* the frame before the head (x64: stores in order) */
     txr->head = h + 1;
     nd_fence();
     if (txr->sleeping) {
@@ -524,7 +532,8 @@ static void report(void)
 }
 
 /* the start: our rings, the driver's pid from the manager, the rings to it,
- * its MAC once it attached them. 0, or -1 (no rings / no driver in time) */
+ * its MAC once it attached them. 0 (no_card: the manager has no driver for
+ * us), or -1 (no rings / no driver in time) */
 static int connect_driver(void)
 {
     manager_pid = m12_dev(DEV_INFO, 0, 11, 0);
@@ -532,7 +541,7 @@ static int connect_driver(void)
         printf("net: no shared memory for the driver's rings\n");
         return -1;
     }
-    for (int waits = 0; waits < 1000 && !rxr->ready; waits++) {
+    for (int waits = 0; waits < 1000 && !rxr->ready && !no_card; waits++) {
         if ((m12_notify_wait(1) & M12_NOTIFY_MSG) == 0)
             continue;
         int sender = -1;
@@ -540,6 +549,8 @@ static int connect_driver(void)
         if (sender >= 0 && !driver_msg(sender, msg))
             m12_send(sender, -11);               /* a control request before we are up: EAGAIN */
     }
+    if (no_card)
+        return 0;
     if (!rxr->ready) {
         printf("net: no network driver attached the rings\n");
         return -1;
@@ -564,19 +575,25 @@ int main(void)
     if (connect_driver() != 0)
         return 1;
     link_seen = rxr->link;
-    printf("net: driver pid %d, %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", driver_pid,
-           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], link_seen ? "up" : "down");
+    if (no_card)
+        printf("net: no network card - 127.0.0.1 only\n");
+    else
+        printf("net: driver pid %d, %02x:%02x:%02x:%02x:%02x:%02x, link %s\n", driver_pid,
+               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], link_seen ? "up" : "down");
 
     lwip_init();
-    netif_add(&nif, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4, NULL, nif_init, ethernet_input);
-    netif_set_default(&nif);
-    netif_set_up(&nif);
-    if (link_seen)
-        netif_set_link_up(&nif);
+    if (!no_card) {
+        netif_add(&nif, IP4_ADDR_ANY4, IP4_ADDR_ANY4, IP4_ADDR_ANY4, NULL, nif_init, ethernet_input);
+        netif_set_default(&nif);
+        netif_set_up(&nif);
+        if (link_seen)
+            netif_set_link_up(&nif);
+    }
     icmp_pcb = raw_new(IP_PROTO_ICMP);
     raw_recv(icmp_pcb, ping_recv, NULL);
     raw_bind(icmp_pcb, IP4_ADDR_ANY);
-    dhcp_start(&nif);
+    if (!no_card)
+        dhcp_start(&nif);
     sock_init();                                     /* the VFS server's sockets (sock.c) */
 
     memset(&sa, 0, sizeof sa);

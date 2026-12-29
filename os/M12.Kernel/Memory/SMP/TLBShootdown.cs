@@ -1,4 +1,5 @@
-﻿namespace M12.Kernel;
+﻿using X64 = M12.Arch.Common.X64;
+namespace M12.Kernel;
 
 /// <summary>
 /// TLB shootdown (docs/EN/SmpPlan.md stage 7): after a page-table change, every
@@ -55,7 +56,7 @@ public static class TLBShootdown
     /// 1 = every such CPU answered; 0 = one did not (it is a suspect now:
     /// every frame freed from now on is held in Memory's quarantine until it
     /// has flushed - the caller may free as usual).</summary>
-    public static int Page(long cr3, int page)
+    public static int Page(long cr3, long page)
     {
         return Remote(cr3, page, 0);
     }
@@ -108,6 +109,9 @@ public static class TLBShootdown
     private static int[] flushGen;           // [c] the first full flush sent to it as a suspect
     private static int unanswered;           // shootdowns a CPU did not answer by FinalUs
 
+    /// <summary>The CPU whose answer a shootdown waits for now, -1 none (Lockup).</summary>
+    public static int WaitsFor = -1;
+
     private static int IsSuspect(int c)
     {
         if (c < 0 || c >= 64)
@@ -117,7 +121,7 @@ public static class TLBShootdown
 
     // the shootdown proper; the CPUs that acknowledged (this one included),
     // or 0 if one did not (it is a suspect now)
-    private static int Remote(long cr3, int page, int all)
+    private static int Remote(long cr3, long page, int all)
     {
         if (lockWord == 0 || request == 0 || SMP.CpuCount() <= 1)
             return 1;
@@ -134,8 +138,8 @@ public static class TLBShootdown
             all = 1;                                // a suspect's flush must be a whole one
         int gen = Atomic.Load(request) + 1;
         Atomic.Store(request + 4, all);
-        Atomic.Store(request + 8, page);
-        Memory.WriteU64(request + 12, cr3);
+        Memory.WriteU64(request + 8, page);        // the whole address (64-bit plan step 4.2)
+        Memory.WriteU64(request + 16, cr3);
         Atomic.Store(request, gen);                 // last: a target that sees gen sees the rest
         int n = SMP.CpuCount();
         int c = 0;
@@ -159,6 +163,7 @@ public static class TLBShootdown
                 int a = CpuArea.Area(c) + M12.Abi.PerCpu.PCPU_TLB_ACK;
                 int warned = 0;
                 long ticks = SMP.TicksOf(c);
+                WaitsFor = c;
                 while (Atomic.Load(a) != gen)
                 {
                     long waited = Clock.NowUs() - start;
@@ -175,6 +180,7 @@ public static class TLBShootdown
                     }
                     X64.Pause();
                 }
+                WaitsFor = -1;
                 if (IsSuspect(c) == 0)
                 {
                     if (warned != 0)
@@ -268,8 +274,8 @@ public static class TLBShootdown
             return;                                 // a shootdown is on: it reaches them
         int gen = Atomic.Load(request) + 1;
         Atomic.Store(request + 4, 1);
-        Atomic.Store(request + 8, 0);
-        Memory.WriteU64(request + 12, 0);
+        Memory.WriteU64(request + 8, 0);
+        Memory.WriteU64(request + 16, 0);
         Atomic.Store(request, gen);
         int me = SMP.CurrentCpu();
         int n = SMP.CpuCount();
@@ -318,7 +324,7 @@ public static class TLBShootdown
         if (Atomic.Load(request + 4) != 0)
             X64.WriteCR3(X64.ReadCR3());
         else
-            Memory.Invlpg(Atomic.Load(request + 8));
+            Memory.Invlpg(Memory.ReadU64(request + 8));
         Atomic.Store(ackAddr, gen);
     }
 

@@ -338,9 +338,13 @@ static long m12_call(long nr, long a, long b, long c)
 #define M12_RECV_SHM 60
 #define M12_INVARIANTS 105            /* op PI_CHECK (0): violations now */
 static int shm_sender, shm_type, shm_len;
+/* the whole rax: the shm window is in the high window (-1 is
+ * sign-extended) */
 static long m12_recv_shm(void)
 {
-    return m12_call(M12_RECV_SHM, (long)&shm_sender, (long)&shm_type, (long)&shm_len);
+    long r;
+    __asm__ volatile("int $0x80" : "=a"(r) : "a"((long)M12_RECV_SHM), "c"((long)&shm_sender), "d"((long)&shm_type), "b"((long)&shm_len) : "memory");
+    return r;
 }
 /* 1 if addr cannot be read by the kernel for this process (EFAULT): no mapping there */
 static int unmapped_at(long addr)

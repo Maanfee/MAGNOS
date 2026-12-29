@@ -1,3 +1,5 @@
+using M12.Compiler.Core;
+
 namespace M12.Kernel;
 
 /// <summary>
@@ -32,7 +34,7 @@ public static partial class Process
     // result post-processing at resume (Table[pid].LalPost)
     private const int LP_NONE = 0, LP_PLAIN = 1, LP_ZERO = 2, LP_WAIT4 = 3, LP_ENOTTY = 4,
         LP_FLAGS = 5, LP_SLEEP = 6, LP_RESTART = 7, LP_NOLINK = 8, LP_MMAP = 9, LP_MMAPSH = 10,
-        LP_WAITID = 11, LP_TCGETS = 12, LP_INTOUT = 13, LP_WINSZ = 14, LP_POLL = 15;
+        LP_WAITID = 11, LP_TCGETS = 12, LP_INTOUT = 13, LP_WINSZ = 14, LP_POLL = 15, LP_SEEK64 = 16;
 
     // Linux x86-64 numbers (the subset served here)
     private const int NR_read = 0, NR_write = 1, NR_open = 2, NR_close = 3, NR_stat = 4, NR_fstat = 5,
@@ -65,7 +67,7 @@ public static partial class Process
         NR_setsockopt = 54, NR_getsockopt = 55, NR_accept4 = 288;
 
     // 1 if the user path names a terminal (/dev/tty*, /dev/ptmx - any case)
-    private static int TtyPath(int p)
+    private static int TtyPath(long p)
     {
         if (LowerAt(p, 0) != 47 || LowerAt(p, 1) != 100 || LowerAt(p, 2) != 101
             || LowerAt(p, 3) != 118 || LowerAt(p, 4) != 47)
@@ -77,7 +79,7 @@ public static partial class Process
         return 0;
     }
 
-    private static int LowerAt(int p, int i)
+    private static int LowerAt(long p, int i)
     {
         int c = UserCopy.ReadU8FromUser(p + i);
         if (c >= 65 && c <= 90)
@@ -115,8 +117,8 @@ public static partial class Process
     // Execve) - consuming it made the second staging native (`test lal`
     // 32). The caller's next LAL syscall clears it (LalHandle).
     private static int argvWide;
-    private static int argvEnvp;
-    private static int takenEnvp;
+    private static long argvEnvp;
+    private static long takenEnvp;
 
     private static int TakeArgvWide(int pid)
     {
@@ -130,7 +132,7 @@ public static partial class Process
     }
 
     // the envp of the execve TakeArgvWide just took (0 = none)
-    private static int TakenEnvp()
+    private static long TakenEnvp()
     {
         return takenEnvp;
     }
@@ -184,6 +186,8 @@ public static partial class Process
         Table[pid].CurrentSyscall = -1;
         Table[pid].InterruptedSyscall = -1;
         Table[pid].GroupStopSig = 0;
+        Table[pid].Held = 0;
+        Table[pid].HoldOwner = 0;
         if (Table[pid].KillPending != 0)
         {
             Table[pid].KillPending = 0;      // a deferred kill of the slot's last occupant: never the next one's
@@ -197,7 +201,8 @@ public static partial class Process
     {
         if (Table[pid].CurrentSyscall != -1 || Table[pid].InterruptedSyscall != -1 || Table[pid].LalPost != LP_NONE || Table[pid].KillPending != 0
             || Table[pid].LalPollPhase != 0 || Table[pid].LalPollMasked != 0 || Table[pid].LalSelBytes != 0
-            || Table[pid].LalSelRd != 0 || Table[pid].LalSelWr != 0 || Table[pid].LalMapAt != 0)
+            || Table[pid].LalSelRd != 0 || Table[pid].LalSelWr != 0 || Table[pid].LalMapAt != 0
+            || Table[pid].Held != 0 || Table[pid].HoldOwner != 0)
             return 0;
         return 1;
     }
@@ -226,10 +231,10 @@ public static partial class Process
     // new name; 0 otherwise) relative to dirfd2, other = mode / rename flags.
     private static long LpPathAt(int pid, int op, int dirfd1, long path1, int dirfd2, long path2, int other)
     {
-        int q1 = Ptr(path1);
+        long q1 = Ptr(path1);
         if (q1 < 0 || UserCopy.ReadU8FromUser(q1) < 0)
             return Err(Capability.EFAULT);
-        int q2 = 0;
+        long q2 = 0;
         if (op == M12.Abi.SyscallABI.PATHAT_RENAME)
         {
             q2 = Ptr(path2);
@@ -244,12 +249,15 @@ public static partial class Process
         return Native(pid, LP_ZERO, M12.Abi.SyscallABI.SYS_PATHAT, op | (d1 << 8) | (d2 << 16), q1, q2);
     }
 
-    // A 64-bit user pointer as M12's 32-bit one; -1 = not representable.
-    private static int Ptr(long p)
+    // A 64-bit user pointer, whole (64-bit plan step 4.8): -1 = not inside
+    // the user's address space (negative, or past the high window). Whether
+    // it is mapped, the copy that uses it decides (EFAULT). Until step 4.8
+    // it was cut to M12's 32-bit one and anything above 2 GB was EFAULT.
+    private static long Ptr(long p)
     {
-        if (p < 0 || p > 0x7FFFFFFF)
+        if (p < 0 || p >= AddressSpace.HighEnd)
             return -1;
-        return (int)p;
+        return p;
     }
 
     private static int Int(long v)
@@ -266,10 +274,12 @@ public static partial class Process
     // A native operation with LAL result handling. If it blocks, the reply
     // resumes the process later and LalResume converts then; if it returns
     // here, it is converted now.
-    private static long Native(int pid, int post, int number, int a1, int a2, int a3)
+    // The arguments go whole (step 4.8): an address the native call does not
+    // take in 64 bits is refused there (Syscall.Dispatch: EFAULT), never cut.
+    private static long Native(int pid, int post, int number, long a1, long a2, long a3)
     {
         Table[pid].LalPost = post;
-        int r = Syscall.Handle(number, a1, a2, a3);
+        int r = (int)Syscall.HandleEntry(number, a1, a2, a3);
         Table[pid].LalPost = LP_NONE;
         long res = LalResult(pid, post, r);
         PollMaskSettle(pid);
@@ -278,7 +288,7 @@ public static partial class Process
 
     // A kernel function called directly (not through Syscall.Handle):
     // -1 + errno -> -errno.
-    private static long Direct(int pid, int r)
+    private static long Direct(int pid, long r)
     {
         if (r == -1)
         {
@@ -312,7 +322,7 @@ public static partial class Process
         int secs = -1;
         if (times != 0)
         {
-            int tp = Ptr(times);
+            long tp = Ptr(times);
             if (tp < 0 || UserCopy.CanRead(tp, 32) == 0)
                 return Err(Capability.EFAULT);
             long asec = UserCopy.ReadU64FromUser(tp);
@@ -340,7 +350,7 @@ public static partial class Process
                 return Native(pid, LP_ZERO, M12.Abi.SyscallABI.SYS_FCNTL, dirfd, M12.Abi.SyscallABI.F_GETFL, 0);
             return Native(pid, LP_ZERO, M12.Abi.SyscallABI.SYS_FDOP, dirfd, M12.Abi.SyscallABI.FO_UTIME, secs);
         }
-        int pp = Ptr(path);
+        long pp = Ptr(path);
         if (pp < 0)
             return Err(Capability.EFAULT);
         int c0 = UserCopy.ReadU8FromUser(pp);
@@ -382,7 +392,7 @@ public static partial class Process
             long path = a1;
             if (n == NR_fchownat)
                 path = a2;
-            int pp = Ptr(path);
+            long pp = Ptr(path);
             if (pp < 0)
                 return Err(Capability.EFAULT);
             if (n == NR_fchownat && i1 != AT_FDCWD && UserCopy.ReadU8FromUser(pp) != 47)
@@ -405,7 +415,7 @@ public static partial class Process
     // is ENOTTY, any other request ENOTTY (Linux: not a terminal ioctl).
     private const int L_ISIG = 1, L_ICANON = 2, L_ECHO = 8, L_ECHOE = 0x10, L_ECHOK = 0x20, L_IEXTEN = 0x8000;
 
-    private static long LalIoctl(int pid, int fd, int req, int arg)
+    private static long LalIoctl(int pid, int fd, int req, long arg)
     {
         int tty = M12.Abi.SyscallABI.SYS_TTY;
         if (req == 0x5401)                                  // TCGETS
@@ -457,7 +467,7 @@ public static partial class Process
     }
 
     // TCGETS: the struct termios (36 bytes) of a terminal in native mode m
-    private static long PutTermios(int p, int m)
+    private static long PutTermios(long p, int m)
     {
         int lflag = 0;
         if ((m & M12.Abi.SyscallABI.TTY_ICANON) != 0)
@@ -494,7 +504,7 @@ public static partial class Process
         long outp = a2;                                  // getitimer: the result
         if (n == NR_setitimer)
             outp = a3;
-        int op = 0;
+        long op = 0;
         if (outp != 0)
         {
             op = Ptr(outp);
@@ -504,7 +514,7 @@ public static partial class Process
         long newMs = -1, newIv = 0;
         if (n == NR_setitimer && a2 != 0)
         {
-            int np = Ptr(a2);
+            long np = Ptr(a2);
             if (np < 0 || UserCopy.CanRead(np, 32) == 0)
                 return Err(Capability.EFAULT);
             long isec = UserCopy.ReadU64FromUser(np), iusec = UserCopy.ReadU64FromUser(np + 8);
@@ -535,7 +545,7 @@ public static partial class Process
     // poll/select: one readiness query of the VFS server (FO_POLL /
     // FO_SELECT); nothing ready and time left - a 10 ms sleep (a caught
     // signal ends it: EINTR), then the call runs again. ms < 0: no timeout.
-    private static long LalWait(int pid, int op, int nfds, int a, int other, long ms)
+    private static long LalWait(int pid, int op, int nfds, long a, long other, long ms)
     {
         int ph = Table[pid].LalPollPhase;
         if (ph == 1)
@@ -630,7 +640,7 @@ public static partial class Process
     {
         if (p == 0)
             return -1;
-        int tp = Ptr(p);
+        long tp = Ptr(p);
         if (tp < 0 || UserCopy.CanRead(tp, 16) == 0)
             return -3;
         long s = UserCopy.ReadU64FromUser(tp);
@@ -652,7 +662,7 @@ public static partial class Process
     {
         if (nfds < 0 || nfds > M12.Abi.KernelConstants.FD_LIMIT)    // poll: any fd (select: FD_SETSIZE 1024, below)
             return Err(Capability.EINVAL);
-        int fp = 0;
+        long fp = 0;
         if (nfds > 0)
         {
             fp = Ptr(fds);
@@ -665,7 +675,7 @@ public static partial class Process
         {
             if (sigmask != 0)
             {
-                int sp = Ptr(sigmask);
+                long sp = Ptr(sigmask);
                 if (sp < 0 || UserCopy.CanRead(sp, 8) == 0)
                     return Err(Capability.EFAULT);
                 set = UserCopy.ReadU64FromUser(sp);
@@ -690,7 +700,7 @@ public static partial class Process
         if (nfds < 0 || nfds > 1024)
             return Err(Capability.EINVAL);
         int bytes = ((nfds + 63) / 64) * 8;
-        int r = 0, w = 0, e = 0;
+        long r = 0, w = 0, e = 0;
         if (rd != 0)
         {
             r = Ptr(rd);
@@ -713,7 +723,7 @@ public static partial class Process
         if (isPselect != 0 && sigdata != 0)
         {
             // { const sigset_t *ss; size_t ss_len; }
-            int sd = Ptr(sigdata);
+            long sd = Ptr(sigdata);
             if (sd < 0 || UserCopy.CanRead(sd, 16) == 0)
                 return Err(Capability.EFAULT);
             long ssp = UserCopy.ReadU64FromUser(sd);
@@ -721,7 +731,7 @@ public static partial class Process
             {
                 if (UserCopy.ReadU64FromUser(sd + 8) != 8)
                     return Err(Capability.EINVAL);
-                int sp = Ptr(ssp);
+                long sp = Ptr(ssp);
                 if (sp < 0 || UserCopy.CanRead(sp, 8) == 0)
                     return Err(Capability.EFAULT);
                 set = UserCopy.ReadU64FromUser(sp);
@@ -744,6 +754,7 @@ public static partial class Process
         }
         // the server leaves the sets alone while nothing is ready (each 10 ms
         // re-issue asks with them); a timeout empties them here, as on Linux
+        // the write set goes to the VFS server in VR_OTHER, 8 bytes (step 4.9)
         Table[pid].LalSelRd = r;
         Table[pid].LalSelWr = w;
         Table[pid].LalSelBytes = bytes;
@@ -780,6 +791,16 @@ public static partial class Process
             return MmapFileDone(pid, r);
         if (post == LP_MMAPSH)
             return MmapSharedDone(pid, r);
+        // lseek's position whole (LSEEK_WIDE): low 32 bits the value, the
+        // high ones in the aux word, bit 31 set; no bit 31: an error
+        if (post == LP_SEEK64)
+        {
+            int aux = Table[pid].FsAux;
+            if ((aux & int.MinValue) != 0)
+                return ((long)(aux & 0x7FFFFFFF) << 32) | (uint)r;
+            if (r != -1)
+                return Err(Capability.EIO);
+        }
         if (r == -1)
         {
             int e = Capability.GetErrno(pid);
@@ -807,7 +828,7 @@ public static partial class Process
         if (post == LP_WINSZ)
         {
             // M12's one screen: its grid (TextPage.Cols x Rows - from the
-            // framebuffer since 2026-12-10, 80x25 before; no pixel size)
+            // framebuffer, 80x25 before; no pixel size)
             if (UserCopy.WriteU32ToUser(Table[pid].LalStatusPtr, TextPage.Rows | (TextPage.Cols << 16)) != UserCopy.OK
                 || UserCopy.WriteU32ToUser(Table[pid].LalStatusPtr + 4, 0) != UserCopy.OK)
                 return Err(Capability.EFAULT);
@@ -845,7 +866,7 @@ public static partial class Process
     // zero when WNOHANG found nobody (r == 0). waitid itself returns 0.
     private static long WaitidDone(int pid, int r)
     {
-        int info = Table[pid].LalStatusPtr;
+        long info = Table[pid].LalStatusPtr;
         if (info == 0)
             return 0;
         int i = 0;
@@ -983,8 +1004,8 @@ public static partial class Process
     //     O_NOCTTY    - do not make a terminal the controlling one: open never
     //                   does on M12 (only TC_SETCTTY);
     //     O_LARGEFILE - 64-bit offsets: always so in LAL (Linux ignores it on
-    //                   x86-64 too; lseek past 2 GiB is EOVERFLOW - a limit of
-    //                   this layer, documented in docs/EN/Toolchain.md);
+    //                   x86-64 too; offsets and positions are whole:
+    //                   files end at the file system's limit);
     //     O_NONBLOCK  - only together with O_DIRECTORY (opendir): a directory
     //                   never blocks. On a file / pipe / terminal it is refused
     //                   (M12 has no non-blocking I/O).
@@ -1021,30 +1042,21 @@ public static partial class Process
         return m;
     }
 
-    // s (a NUL-terminated byte string here) into a zero-padded field
-    private static unsafe int PutBytes(int dst, string s, int field)
+    // s (ASCII, shorter than the field) into a zero-padded field
+    private static int PutBytes(long dst, string s, int field)
     {
-        fixed (char* p = s)
+        for (int i = 0; i < field; i++)
         {
-            byte* bp = (byte*)p;
-            int i = 0;
-            int ended = 0;
-            while (i < field)
-            {
-                int b = 0;
-                if (ended == 0)
-                    b = bp[i];
-                if (b == 0)
-                    ended = 1;
-                if (UserCopy.WriteU8ToUser(dst + i, b) != UserCopy.OK)
-                    return -1;
-                i = i + 1;
-            }
+            int b = 0;
+            if (i < s.Length)
+                b = s[i];
+            if (UserCopy.WriteU8ToUser(dst + i, b) != UserCopy.OK)
+                return -1;
         }
         return 0;
     }
 
-    private static long Timespec(int p, long ms)
+    private static long Timespec(long p, long ms)
     {
         if (UserCopy.WriteU64ToUser(p, ms / 1000) != UserCopy.OK
             || UserCopy.WriteU64ToUser(p + 8, (ms % 1000) * 1000000) != UserCopy.OK)
@@ -1064,7 +1076,7 @@ public static partial class Process
     // value (tv_nsec outside [0, 1e9), tv_sec < 0), -2 unreadable. A valid
     // but huge tv_sec saturates (no overflow, no false EINVAL): Linux takes
     // any non-negative tv_sec.
-    private static long TimespecMs(int p)
+    private static long TimespecMs(long p)
     {
         if (p < 0 || UserCopy.CanRead(p, 16) == 0)
             return -2;
@@ -1128,8 +1140,8 @@ public static partial class Process
         // accepted and silently never delivered
         if (Signal.IsValidSignal(sig) == 0)
             return Err(Capability.EINVAL);
-        int act = Ptr(actL);
-        int old = Ptr(oldL);
+        long act = Ptr(actL);
+        long old = Ptr(oldL);
         if ((actL != 0 && act < 0) || (oldL != 0 && old < 0))
             return Err(Capability.EFAULT);
         long handler = 0, flags = 0, restorer = 0, set = 0;
@@ -1159,7 +1171,7 @@ public static partial class Process
                 // M12 - a missing feature, not a bad argument
                 if (Signal.CanInstallHandler(sig) == 0)
                     return Err(Capability.ENOSYS);
-                int ce = CheckHandler(pid, sig, (int)handler);
+                int ce = CheckHandler(pid, sig, handler);   // whole: libc's code is mmapped high (step 4.10)
                 if (ce != 0)
                     return Err(ce);
             }
@@ -1178,7 +1190,7 @@ public static partial class Process
             if ((flags & L_SA_NODEFER) != 0) mf = mf | Signal.SA_NODEFER;
             if ((flags & L_SA_RESETHAND) != 0) mf = mf | Signal.SA_RESETHAND;
             if ((flags & L_SA_NOCLDSTOP) != 0 && sig == Signal.SIGCHLD) mf = mf | Signal.SA_NOCLDSTOP;
-            Signal.SetAction(pid, sig, (int)handler, mf, MaskFromLinux(set));
+            Signal.SetAction(pid, sig, handler, mf, MaskFromLinux(set));
             // the Linux sa_flags + sa_restorer for oldact, whatever the handler
             // (PushFrame enters only real handlers, so DFL/IGN never run)
             Signal.SetLal(pid, sig, flags, restorer);
@@ -1201,8 +1213,8 @@ public static partial class Process
     {
         if (setsize != 8)
             return Err(Capability.EINVAL);
-        int setp = Ptr(setL);
-        int oldp = Ptr(oldL);
+        long setp = Ptr(setL);
+        long oldp = Ptr(oldL);
         if ((setL != 0 && setp < 0) || (oldL != 0 && oldp < 0))
             return Err(Capability.EFAULT);
         int m = 0;
@@ -1227,12 +1239,12 @@ public static partial class Process
             else
                 Signal.SetBlocked(pid, m);
         }
-        return AfterSyscall(0);
+        return (int)AfterSyscall(0);
     }
 
     // nanosleep / clock_nanosleep: sleep ms (relative), rem gets the rest if
     // a signal interrupts it
-    private static long SleepMs(int pid, long ms, int rem)
+    private static long SleepMs(int pid, long ms, long rem)
     {
         if (ms <= 0)
             return 0;
@@ -1258,8 +1270,8 @@ public static partial class Process
         long known = 0xFF | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
         if ((flags & ~known) != 0 || newsp != 0 || (flags & 0xFF) != Signal.SIGCHLD)
             return Err(Capability.ENOSYS);
-        int pt = Ptr(ptid);
-        int ct = Ptr(ctid);
+        long pt = Ptr(ptid);
+        long ct = Ptr(ctid);
         if (((flags & CLONE_PARENT_SETTID) != 0 && pt < 0)
             || ((flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) != 0 && ct < 0))
             return Err(Capability.EFAULT);
@@ -1322,14 +1334,14 @@ public static partial class Process
         long known = 0xFF | L_CLONE_VM | L_CLONE_VFORK;
         if ((flags & ~known) != 0 || ((flags & 0xFF) != Signal.SIGCHLD && (flags & 0xFF) != 0))
             return Err(Capability.ENOSYS);
-        if (newsp < 0 || newsp > UserAccess.UserPtrMax)
-            return Err(Capability.EINVAL);
+        if (newsp < 0 || newsp >= AddressSpace.HighEnd)
+            return Err(Capability.EINVAL);               // a stack anywhere in the user windows (step 4.8)
         return Direct(pid, VforkShared(newsp));
     }
 
     // getrusage(who, usage): RUSAGE_SELF / RUSAGE_THREAD - this process's CPU
     // time, RUSAGE_CHILDREN - its reaped children's (ProcessAccounting.cs)
-    private static long GetRusage(int pid, int who, int buf)
+    private static long GetRusage(int pid, int who, long buf)
     {
         if (who != 0 && who != -1 && who != 1)
             return Err(Capability.EINVAL);
@@ -1396,7 +1408,7 @@ public static partial class Process
     // takes the mapping back (Linux: the error, nothing mapped)
     private static long MmapFileDone(int pid, int r)
     {
-        int at = Table[pid].LalMapAt;
+        long at = Table[pid].LalMapAt;
         int len = Table[pid].LalMapLen;
         if (r == -1)
         {
@@ -1435,7 +1447,7 @@ public static partial class Process
     // terminal, RamFS /TMP) is ENODEV, as an unmappable file on Linux.
     private static long MmapSharedDone(int pid, int r)
     {
-        int at = Table[pid].LalMapAt;
+        long at = Table[pid].LalMapAt;
         int len = Table[pid].LalMapLen;
         if (r == -1)
             return MmapFileDone(pid, r);            // the error, nothing mapped
@@ -1547,18 +1559,24 @@ public static partial class Process
             || ((ptrs & 8) != 0 && BadPtr(a4) != 0) || ((ptrs & 16) != 0 && BadPtr(a5) != 0)
             || ((ptrs & 32) != 0 && BadPtr(a6) != 0))
             return Err(Capability.EFAULT);
-        // sendto / recvfrom's length is a size_t; every other argument an
-        // int or a pointer (checked above) - unused ones go as 0
-        int x3 = (int)a3;
+        // arguments 3..6 reach the VFS server whole in VR_OTHER / VR_X1..X3
+        // (8 bytes each since step 4.9) - a pointer as it is, an int argument
+        // as its low 32 bits (Linux reads an int that way; the server takes
+        // the low half too); argument 2 is SYS_SOCKCALL's arg3, whole for the
+        // calls that take a pointer there (Syscall.WideArgs)
+        long x3 = (int)a3;
+        if ((ptrs & 4) != 0)
+            x3 = a3;
+        // sendto / recvfrom's length is a size_t
         if (op == M12.Abi.SyscallABI.SK_SENDTO || op == M12.Abi.SyscallABI.SK_RECVFROM)
             x3 = Int(a3);
         if (args < 3)
             x3 = 0;
         fsNextOther = x3;
-        fsNextX1 = args >= 4 ? (int)a4 : 0;
-        fsNextX2 = args >= 5 ? (int)a5 : 0;
-        fsNextX3 = args >= 6 ? (int)a6 : 0;
-        return Native(pid, LP_PLAIN, M12.Abi.SyscallABI.SYS_SOCKCALL, op, (int)a1, (int)a2);
+        fsNextX1 = args >= 4 ? ((ptrs & 8) != 0 ? a4 : (int)a4) : 0;
+        fsNextX2 = args >= 5 ? ((ptrs & 16) != 0 ? a5 : (int)a5) : 0;
+        fsNextX3 = args >= 6 ? ((ptrs & 32) != 0 ? a6 : (int)a6) : 0;
+        return Native(pid, LP_PLAIN, M12.Abi.SyscallABI.SYS_SOCKCALL, op, (int)a1, a2);
     }
 
     // 1 iff a non-NULL pointer argument does not fit the user window
@@ -1593,7 +1611,7 @@ public static partial class Process
             argvWide = 0;                                // an earlier execve of ours is over
         Table[pid].LalNr = n;
         Table[pid].LalLast = 1;
-        int p1 = Ptr(a1), p2 = Ptr(a2), p3 = Ptr(a3);
+        long p1 = Ptr(a1), p2 = Ptr(a2), p3 = Ptr(a3);
         // Linux reads an int-typed argument (fd, pid, signal, flags, prot,
         // mode, options, clock id, how, cmd) as the LOW 32 BITS of its
         // register: a C caller passing an int through syscall()'s varargs
@@ -1622,7 +1640,7 @@ public static partial class Process
             int i = 0;
             while (i < i3)
             {
-                int iov = p2 + i * 16;
+                long iov = p2 + i * 16;
                 if (UserCopy.CanRead(iov, 16) == 0)
                     return Err(Capability.EFAULT);
                 long b = UserCopy.ReadU64FromUser(iov);
@@ -1645,7 +1663,7 @@ public static partial class Process
                 path = a2;
                 flags = i3;
             }
-            int pp = Ptr(path);
+            long pp = Ptr(path);
             if (pp < 0)
                 return Err(Capability.EFAULT);
             // Linux's order: the flags, then the path, then the directory fd
@@ -1668,9 +1686,11 @@ public static partial class Process
             return Native(pid, LP_PLAIN, M12.Abi.SyscallABI.SYS_CLOSE, i1, 0, 0);
         if (n == NR_lseek)
         {
-            if (a2 > 2147483647L || a2 < -2147483648L)
-                return Err(Capability.EOVERFLOW);
-            return Native(pid, LP_PLAIN, M12.Abi.SyscallABI.SYS_LSEEK, i1, (int)a2, i3);
+            // the offset and the position whole (LSEEK_WIDE; with
+            // 32 bits each, past 2 GiB EOVERFLOW)
+            fsNextOther = a2;
+            fsNextX1 = M12.Abi.SyscallABI.LSEEK_WIDE;
+            return Native(pid, LP_SEEK64, M12.Abi.SyscallABI.SYS_LSEEK, i1, 0, i3);
         }
         if (n == NR_fstat)
         {
@@ -1823,16 +1843,15 @@ public static partial class Process
         }
         if (n == NR_truncate || n == NR_ftruncate)
         {
-            // M12's file sizes are below 2 GB here (a 32-bit length)
+            // the length whole (it was 32 bits, past 2 GiB EFBIG):
+            // past the file system's limit EFBIG (FAT32 4 GiB - 1)
             if (a2 < 0)
                 return Err(Capability.EINVAL);
-            if (a2 > 0x7FFFFFFFL)
-                return Err(M12.Abi.SyscallABI.EFBIG);
             if (n == NR_ftruncate)
-                return Native(pid, LP_ZERO, M12.Abi.SyscallABI.SYS_FDOP, i1, M12.Abi.SyscallABI.FO_TRUNCATE, (int)a2);
+                return Native(pid, LP_ZERO, M12.Abi.SyscallABI.SYS_FDOP, i1, M12.Abi.SyscallABI.FO_TRUNCATE, a2);
             if (p1 < 0)
                 return Err(Capability.EFAULT);
-            return Native(pid, LP_ZERO, M12.Abi.SyscallABI.SYS_PATHOP, p1, M12.Abi.SyscallABI.FO_TRUNCATE, (int)a2);
+            return Native(pid, LP_ZERO, M12.Abi.SyscallABI.SYS_PATHOP, p1, M12.Abi.SyscallABI.FO_TRUNCATE, a2);
         }
         // every FAT write is committed (journal) before it returns: the data
         // is on the disk already - fsync only checks the fd
@@ -1865,7 +1884,7 @@ public static partial class Process
                 op = a2;
                 np = a4;
             }
-            int po = Ptr(op), pn = Ptr(np);
+            long po = Ptr(op), pn = Ptr(np);
             if (po < 0 || pn < 0)
                 return Err(Capability.EFAULT);
             if (n == NR_linkat && ((i1 != AT_FDCWD && UserCopy.ReadU8FromUser(po) != 47)
@@ -1901,7 +1920,7 @@ public static partial class Process
                 path = a2;
                 size = a4;
             }
-            int rp = Ptr(path);
+            long rp = Ptr(path);
             if (rp < 0)
                 return Err(Capability.EFAULT);
             if (size <= 0)
@@ -2017,10 +2036,11 @@ public static partial class Process
         if (n == NR_brk)
         {
             int mm = MemOf(pid);                         // the group's break (threads; a vfork child: its owner's)
-            int cur = Table[mm].HeapEnd;
+            long cur = Table[mm].HeapEnd;
             if (a1 == 0 || a1 < Table[mm].HeapStart || p1 < 0)
                 return cur;
-            if (Sbrk(p1 - cur) < 0)
+            long grow = p1 - cur;                        // whole: the heap is in the high window
+            if (Sbrk(grow) < 0)
                 return Table[mm].HeapEnd;                // Linux: the unchanged break
             return Table[mm].HeapEnd;
         }
@@ -2051,9 +2071,14 @@ public static partial class Process
             long prot = i3, flags = (long)(uint)i4;
             if (a2 <= 0 || (prot & ~7L) != 0 || (a6 & 4095) != 0 || a6 < 0)
                 return Err(Capability.EINVAL);
-            if (a2 > 0x7FFFF000L)
+            // the length whole (it was at most 0x7FFFF000): an
+            // anonymous mapping up to the high window's size, a file mapping
+            // within the first 2 GiB of the file (the page cache's), below
+            if (a2 > AddressSpace.HighEnd - AddressSpace.HighBase)
                 return Err(Capability.ENOMEM);
-            long known = 0x03 | 0x10 | 0x20 | 0x800 | 0x1000 | 0x4000 | 0x8000 | 0x20000 | 0x100000;
+            // 0x40 MAP_32BIT: the low window (below 1 GB here - Linux's first
+            // 2 GB); without it the high window (step 4.10)
+            long known = 0x03 | 0x10 | 0x20 | 0x40 | 0x800 | 0x1000 | 0x4000 | 0x8000 | 0x20000 | 0x100000;
             if ((flags & ~known) != 0)
                 return Err(Capability.EINVAL);
             long type = flags & 3;
@@ -2067,7 +2092,7 @@ public static partial class Process
             int anon = 0;
             if ((flags & 0x20) != 0)
                 anon = 1;
-            if (anon == 0 && a6 > 0x7FFFF000L)
+            if (anon == 0 && (a6 > 0x7FFFF000L || a2 > 0x7FFFF000L || a6 + a2 > 0x80000000L))
                 return Err(Capability.EOVERFLOW);
             int fixedMap = 0;
             if ((flags & 0x100010) != 0)
@@ -2089,16 +2114,16 @@ public static partial class Process
                 rowKind = 1;
             if (sharedMap != 0 && anon == 0)
                 rowKind = 2;
-            int at;
+            long at;
             if (fixedMap != 0)
             {
                 int noReplace = 0;
                 if ((flags & 0x100000) != 0 && (flags & 0x10) == 0)
                     noReplace = 1;
-                at = VMA.MmapFixedEx(p1, (int)a2, mapProt, noReplace, rowKind);
+                at = VMA.MmapFixedEx(p1, a2, mapProt, noReplace, rowKind);
             }
             else
-                at = VMA.MmapEx((int)a2, mapProt, rowKind);
+                at = VMA.MmapEx(a2, mapProt, rowKind, (flags & 0x40) != 0 ? 1 : 0);
             if (at == -1)
                 return Direct(pid, at);
             if (anon == 0)
@@ -2116,14 +2141,14 @@ public static partial class Process
                 // gets a page filled only partly (a2 <= 0x7FFFF000: no overflow)
                 int fill = (int)((a2 + 4095) & ~4095L);
                 if (rowKind == 2)
-                    return Native(pid, LP_MMAPSH, M12.Abi.SyscallABI.SYS_PREAD, i5, at, fill);
+                    return Native(pid, LP_MMAPSH, M12.Abi.SyscallABI.SYS_PREAD, i5, at, fill);   // the buffer whole (SYS_PREAD: FileBufferArgs)
                 // private: the server may map the cached pages instead of
                 // reading (VOP_PCMAP - it knows the file, the kernel does not)
                 fsNextX1 = M12.Abi.SyscallABI.PREAD_MAPFILL;
                 return Native(pid, LP_MMAP, M12.Abi.SyscallABI.SYS_PREAD, i5, at, fill);
             }
             if ((flags & 0x8000) != 0)
-                VMA.Populate(MemOf(pid), at, (int)a2);    // best effort, as on Linux
+                VMA.Populate(MemOf(pid), at, a2);         // best effort, as on Linux
             return at;
         }
         if (n == NR_pread64)
@@ -2132,9 +2157,7 @@ public static partial class Process
                 return Err(Capability.EFAULT);
             if (a4 < 0)
                 return Err(Capability.EINVAL);
-            if (a4 > 0x7FFFFFFFL)
-                return Err(Capability.EOVERFLOW);
-            fsNextOther = (int)a4;
+            fsNextOther = a4;                    // whole (past 2 GiB was EOVERFLOW)
             return Native(pid, LP_PLAIN, M12.Abi.SyscallABI.SYS_PREAD, i1, p2, Int(a3));
         }
         if (n == NR_pwrite64)
@@ -2143,9 +2166,7 @@ public static partial class Process
                 return Err(Capability.EFAULT);
             if (a4 < 0)
                 return Err(Capability.EINVAL);
-            if (a4 > 0x7FFFFFFFL)
-                return Err(M12.Abi.SyscallABI.EFBIG);
-            fsNextOther = (int)a4;
+            fsNextOther = a4;                    // whole: past the file system's limit EFBIG (FAT32 4 GiB - 1)
             return Native(pid, LP_PLAIN, M12.Abi.SyscallABI.SYS_PWRITE, i1, p2, Int(a3));
         }
         if (n == NR_madvise)
@@ -2168,11 +2189,13 @@ public static partial class Process
             long advLen = (a2 + 4095) & ~4095L;
             if (advLen == 0)
                 return 0;
-            if (a1 >= UserAccess.UserPtrMax || advLen > (long)UserAccess.UserPtrMax - a1
-                || VMA.RangeMapped((int)a1, a1 + advLen) == 0)
+            // inside the user's address space (the high window's end its top,
+            // step 4.8 - it was 1 GB), every page mapped
+            if (a1 >= AddressSpace.HighEnd || advLen > AddressSpace.HighEnd - a1
+                || VMA.RangeMapped(a1, a1 + advLen) == 0)
                 return Err(Capability.ENOMEM);
             if (adv == 4 || adv == 8)
-                return Direct(pid, VMA.MadviseDontNeed((int)a1, (int)(a1 + advLen - 1) + 1));
+                return Direct(pid, VMA.MadviseDontNeed(a1, a1 + advLen));
             return 0;
         }
         if (n == NR_msync)
@@ -2184,21 +2207,21 @@ public static partial class Process
             if ((a1 & 4095) != 0 || (i3 & ~7) != 0 || (i3 & 5) == 5)
                 return Err(Capability.EINVAL);
             // the range: whole pages, no wrap, inside M12's user addresses
-            // (below UserPtrMax, 1 GB - so start and end both fit an int),
-            // every byte mapped - else ENOMEM (Linux). Checked in 64 bits,
-            // before anything is collected.
-            if (a2 < 0 || a1 < 0 || a1 >= UserAccess.UserPtrMax)
+            // (below the high window's end, step 4.8 - it was 1 GB), every
+            // byte mapped - else ENOMEM (Linux). Checked in 64 bits, before
+            // anything is collected.
+            if (a2 < 0 || a1 < 0 || a1 >= AddressSpace.HighEnd)
                 return Err(Capability.ENOMEM);
             // a length that near long.MaxValue would wrap the rounding below
             // (negative, past every check, "synced" nothing): ENOMEM, as Linux
             if (a2 > long.MaxValue - 4095)
                 return Err(Capability.ENOMEM);
             long syncLen = (a2 + 4095) & ~4095L;
-            if (syncLen > (long)UserAccess.UserPtrMax - a1)
+            if (syncLen > AddressSpace.HighEnd - a1)
                 return Err(Capability.ENOMEM);
             if (syncLen == 0)
                 return 0;
-            if (VMA.RangeMapped((int)a1, a1 + syncLen) == 0)
+            if (VMA.RangeMapped(a1, a1 + syncLen) == 0)
                 return Err(Capability.ENOMEM);
             int dirtyNow = PageCache.CollectDirty(Table[MemOf(pid)].Cr3, a1, a1 + syncLen);
             if (dirtyNow == 0)
@@ -2210,9 +2233,10 @@ public static partial class Process
         }
         if (n == NR_munmap)
         {
-            if ((a1 & 4095) != 0 || a2 <= 0 || p1 < 0 || a2 > 0x7FFFFFFF)
+            // the length whole (past 2 GiB was EINVAL)
+            if ((a1 & 4095) != 0 || a2 <= 0 || p1 < 0 || a2 > AddressSpace.HighEnd)
                 return Err(Capability.EINVAL);
-            return Direct(pid, VMA.Munmap(p1, (int)a2));
+            return Direct(pid, VMA.Munmap(p1, a2));
         }
         if (n == NR_mprotect)
         {
@@ -2224,12 +2248,12 @@ public static partial class Process
                 return Err(Capability.EINVAL);
             if (a2 == 0)
                 return 0;                                // Linux: an empty range is a no-op
-            if (a2 > 0x7FFFFFFF - a1)
-                return Err(Capability.ENOMEM);           // past the user address space
+            if (a2 > AddressSpace.HighEnd - a1)
+                return Err(Capability.ENOMEM);           // past the user address space (the high window's end)
             int noAccess = 0;
             if (i3 == 0)
                 noAccess = 1;
-            return Direct(pid, ProtectRange(p1, (int)a2, i3, noAccess));
+            return Direct(pid, ProtectRange(p1, a2, i3, noAccess));   // the length whole
         }
 
         // ---- process ----
@@ -2317,7 +2341,7 @@ public static partial class Process
         if (n == NR_vfork)
             return Direct(pid, VforkShared(0));
         if (n == NR_clone && (a1 & CLONE_THREAD) != 0)
-            return CloneThread(pid, a1, a2, a3, a4, a5);
+            return CloneThread(pid, a1, a2, a3, a4, a5, 0);
         if (n == NR_clone && (a1 & L_CLONE_VM) != 0 && (a1 & L_CLONE_VFORK) != 0)
             return CloneVfork(pid, a1, a2);
         if (n == NR_clone)
@@ -2546,7 +2570,7 @@ public static partial class Process
                 return Err(Capability.EINVAL);
             if (a4 != 0)
             {
-                int o = Ptr(a4);
+                long o = Ptr(a4);
                 long lim = -1;                           // RLIM_INFINITY: no limit M12 enforces
                 if (i2 == 3)                             // RLIMIT_STACK
                     lim = AddressSpace.UserStackSize;
@@ -2621,13 +2645,16 @@ public static partial class Process
         return lalMissing[i];
     }
 
-    // FS base: compiler intrinsics (compiler/AOT/Program.cs) bound to
+    // FS base: [Native] methods bound to
     // process.asm m12_Process_SetFsBase / GetFsBase / LoadFsBase (proc_fsbase,
     // the MSR 0xC0000100) - these C# bodies are never compiled. If they ever
     // were (a lost intrinsic entry), they must not quietly return 0: they
     // throw (a kernel panic), and build.sh refuses a kernel whose symbols do
     // not come from process.o. At run time: `test helloc` group 33.
-    private static void SetFsBase(int pid, long fsBase) { throw new System.InvalidOperationException("SetFsBase: intrinsic not bound"); }
-    private static long GetFsBase(int pid) { throw new System.InvalidOperationException("GetFsBase: intrinsic not bound"); }
-    private static void LoadFsBase(int pid) { throw new System.InvalidOperationException("LoadFsBase: intrinsic not bound"); }
+    [Native(TargetArchitecture.X64, "m12_Process_SetFsBase")]
+    private static extern void SetFsBase(int pid, long fsBase);
+    [Native(TargetArchitecture.X64, "m12_Process_GetFsBase")]
+    private static extern long GetFsBase(int pid);
+    [Native(TargetArchitecture.X64, "m12_Process_LoadFsBase")]
+    private static extern void LoadFsBase(int pid);
 }

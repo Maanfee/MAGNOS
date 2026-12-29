@@ -1,7 +1,7 @@
 namespace M12.CompilerTests;
 
 // Real generics (docs/EN/CompilerFeatures.md, "Generics"): M12AOT specializes
-// every instantiation (compiler/AOT/Generics/GenericInstantiator.cs) - a
+// every instantiation (compiler/M12.AOT/Common/Generics/GenericInstantiator.cs) - a
 // closed copy of the type / method per distinct argument list, with every
 // signature, field and token substituted - so value-type arguments get their
 // real size and every instantiation its own static fields. Groups:

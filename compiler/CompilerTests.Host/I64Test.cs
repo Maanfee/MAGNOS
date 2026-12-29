@@ -15,7 +15,7 @@ namespace M12.CompilerTests;
 //
 // Deliberately NOT a full N×N cross product between all 9 (or 5) boundary
 // values - partners are limited to {1, itself} for two safety reasons, not
-// just to keep this file a reasonable size: (1) real x86 hardware raises a
+// just to keep this file a reasonable size: (1) real x64 hardware raises a
 // #DE (divide error) FAULT, not just a wrong answer, for a divisor of zero
 // AND for long.MinValue/-1 specifically (the true quotient, 2^63, doesn't
 // fit in a signed 64-bit register) - a full cross product would need to

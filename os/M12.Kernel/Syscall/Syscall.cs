@@ -1,3 +1,6 @@
+using X64 = M12.Arch.Common.X64;
+using M12.Compiler.Core;
+
 namespace M12.Kernel;
 
 /// <summary>
@@ -199,7 +202,7 @@ public static class Syscall
     // (IRQ n = bit n, console stream = UserDriver.NOTIFY_CONSOLE).
     public const int SYS_NOTIFY_WAIT = M12.Abi.SyscallABI.SYS_NOTIFY_WAIT;
     // An interrupt line as a notification: none is user-ownable - the ISA ones
-    // went with the PS/2 keyboard, the PCI ones (INTx) on 2026-12-02 (devices
+    // went with the PS/2 keyboard, the PCI ones (INTx) too (devices
     // interrupt by message, SYS_DEV DEV_MSI_BIND). EINVAL. CAP_SYS_RAWIO.
     public const int SYS_IRQ_BIND = M12.Abi.SyscallABI.SYS_IRQ_BIND;
     // Port I/O on an allow-listed port: arg1 op (0 in, 1 out), arg2 port,
@@ -276,7 +279,8 @@ public static class Syscall
     }
 
     /// <summary>syscall.asm m12_syscall_init_fast_entry: EFER.SCE + STAR/LSTAR/FMASK.</summary>
-    public static void InitFastEntry() { }
+    [Native(TargetArchitecture.X64, "m12_syscall_init_fast_entry")]
+    public static extern void InitFastEntry();
 
     public static void Initialize()
     {
@@ -307,6 +311,7 @@ public static class Syscall
         SetMeta(SYS_MMAP, 0, PTR_NONE, 0, 0, 0);
         SetMeta(SYS_MUNMAP, 0, PTR_NONE, 0, 0, 0);
         SetMeta(SYS_MMAP_FIXED, 0, PTR_NONE, 0, 0, 0);
+        SetMeta(M12.Abi.SyscallABI.SYS_GC_MAP, 0, PTR_NONE, 0, 0, 0);
         SetMeta(SYS_FORK, 0, PTR_NONE, 0, 0, 0);
         SetMeta(SYS_GETARGC, 0, PTR_NONE, 0, 0, 0);
         SetMeta(SYS_GETARG, 0, PTR_NONE, 0, 0, 0);
@@ -440,6 +445,12 @@ public static class Syscall
         // the combined RPC halves: their out-sender pointer is arg3, optional (IPC.PortCall)
         SetMeta(SYS_PORT_CALL, 0, PTR_BUF_WRITE, 3, 1, 4);
         SetMeta(SYS_PORT_REPLY_RECV, 0, PTR_BUF_WRITE, 3, 1, 4);
+        // threads of a C# program: their pointers are checked in NativeThread.cs
+        SetMeta(M12.Abi.SyscallABI.SYS_THREAD_CREATE, 0, PTR_NONE, 0, 0, 0);
+        SetMeta(M12.Abi.SyscallABI.SYS_THREAD_EXIT, 0, PTR_NONE, 0, 0, 0);
+        SetMeta(M12.Abi.SyscallABI.SYS_FUTEX_WAIT, 0, PTR_NONE, 0, 0, 0);
+        SetMeta(M12.Abi.SyscallABI.SYS_FUTEX_WAKE, 0, PTR_NONE, 0, 0, 0);
+        SetMeta(M12.Abi.SyscallABI.SYS_THREAD_CTL, 0, PTR_NONE, 0, 0, 0);
 
         Terminal.WriteLine("Syscall: dispatch table ready");
     }
@@ -452,17 +463,192 @@ public static class Syscall
     /// </summary>
     public static int Handle(int number, int arg1, int arg2, int arg3)
     {
+        return (int)HandleEntry(number, arg1, arg2, arg3);
+    }
+
+    /// <summary>The trap's entry (syscall.asm SYSCALL_BODY, 64-bit plan step
+    /// 4.1): the arguments in 64 bits - int 0x80 sign-extends its ints, int
+    /// 0x81 passes rcx rdx rbx whole - and the result in 64 bits (rax).</summary>
+    public static long HandleEntry(int number, long arg1, long arg2, long arg3)
+    {
         if (number >= 0 && number < 290)
             Bkl.HoldFor(10 + number);
         Process.NoteSyscall(Process.GetCurrentId(), number);
         Memory.NoteSyscall(Process.GetCurrentId(), number);
-        int r = Dispatch(number, arg1, arg2, arg3);
+        long r = Dispatch(number, arg1, arg2, arg3);
         Memory.CheckWatch(1);
         return Process.AfterSyscall(r);
     }
 
-    private static int Dispatch(int number, int arg1, int arg2, int arg3)
+    /// <summary>The arguments of call number (sub-operation op = arg1 where it
+    /// matters) its handler takes in 64 bits: bit 0 = arg1, 1 = arg2, 2 =
+    /// arg3. Any other argument must be an int's sign extension - the handlers
+    /// that take ints never see an address cut to its low half. The groups
+    /// move here as their handlers take long: step 4.3 the memory calls on an
+    /// address (the high window is theirs); step 4.4 the file calls' paths
+    /// (copied in here) and the buffers of the calls the VFS server takes
+    /// whole (FileBufferArgs).</summary>
+    // `test timer` G (PI_SMP 164): SYS_UPTIME of one process as if the machine
+    // had been up that much longer - the 24.8-day mark without waiting for it
+    private static int uptimeShiftPid = -1;
+    private static long uptimeShiftMs;
+
+    /// <summary>PI_SMP 164: the calling process's SYS_UPTIME `seconds` later
+    /// from now on (0: as it is). 0.</summary>
+    public static int ShiftUptime(int seconds)
     {
+        uptimeShiftMs = (long)seconds * 1000;
+        uptimeShiftPid = seconds > 0 ? Process.GetCurrentId() : -1;
+        return 0;
+    }
+
+    public static int WideArgs(int number, long op, long op2)
+    {
+        // step 4.9: poll's pollfd array / select's read set (SYS_FDOP's
+        // sub-operation is arg2), and the Linux socket calls whose second
+        // argument is a pointer (SYS_SOCKCALL's arg3; arguments 3-6 travel
+        // in the record's 8-byte VR_OTHER / VR_X1..X3). And their path, as for
+        // every file call below: statfs and fstatat take both (with
+        // only the buffer named, a path above 2 GB would be EFAULT)
+        int vw = VfsWideArgs(number, op, op2);
+        if (vw != 0)
+            return vw | (PathArgMask(number, (int)op) & 7);
+        // the address whole; the length too (SYS_PROTECT
+        // has none: one page)
+        if (number == SYS_MMAP_FIXED || number == SYS_MUNMAP || number == M12.Abi.SyscallABI.SYS_GC_MAP)
+            return 1 | 2;
+        if (number == SYS_PROTECT || number == SYS_MMAP || number == SYS_SBRK)
+            return 1;                    // (SYS_MMAP: the length, arg1; SYS_SBRK: the delta)
+        // step 4.6: execv / execve's argv and envp (8-byte pointer arrays,
+        // the strings anywhere in the user windows)
+        if (number == SYS_EXECV || number == SYS_EXECVE)
+            return 1 | 2 | 4;
+        if (number == SYS_EXEC)
+            return 1;                    // (the path: a Heap.Alloc string is high)
+        if (Process.FsIsFileSyscall(number) != 0)
+            return (PathArgMask(number, (int)op) & 7) | FileBufferArgs(number);
+        return DataPointerArgs(number, op);
+    }
+
+    /// <summary>Step 4.9: the arguments of the multi-purpose VFS calls that go
+    /// whole into the request record (bit 2 = arg3) - WideArgs lets them
+    /// through, the forward (Dispatch) keeps them whole.</summary>
+    private static int VfsWideArgs(int number, long op, long op2)
+    {
+        if (number == SYS_FDOP && (op2 == M12.Abi.SyscallABI.FO_POLL || op2 == M12.Abi.SyscallABI.FO_SELECT
+                || op2 == M12.Abi.SyscallABI.FO_STATFS || op2 == M12.Abi.SyscallABI.FO_TRUNCATE))
+            return 4;                    // (FO_TRUNCATE: the length whole)
+        if (number == M12.Abi.SyscallABI.SYS_SOCKCALL && SockPointerArg(op) != 0)
+            return 4;
+        // step 4.10 (a Linux program's memory is above 128 GB): statfs's
+        // buffer (SYS_PATHOP's sub-operation is arg2 too), fstatat's stat
+        // buffer (arg3; the path, arg2, is copied in)
+        if (number == M12.Abi.SyscallABI.SYS_PATHOP && (op2 == M12.Abi.SyscallABI.FO_STATFS || op2 == M12.Abi.SyscallABI.FO_TRUNCATE))
+            return 4;
+        if (number == M12.Abi.SyscallABI.SYS_FSTATAT)
+            return 4;
+        // `test vfscontract` / `test sock`: SYS_FAT_CRASH 30's buffer (a
+        // Heap.Alloc one, in the high window)
+        if (number == M12.Abi.SyscallABI.SYS_FAT_CRASH && op == 30)
+            return 2;
+        return 0;
+    }
+
+    /// <summary>1 iff SYS_SOCKCALL's sub-operation op takes a pointer as the
+    /// Linux call's second argument (SYS_SOCKCALL's arg3).</summary>
+    private static int SockPointerArg(long op)
+    {
+        if (op == M12.Abi.SyscallABI.SK_BIND || op == M12.Abi.SyscallABI.SK_CONNECT
+            || op == M12.Abi.SyscallABI.SK_ACCEPT || op == M12.Abi.SyscallABI.SK_SENDTO
+            || op == M12.Abi.SyscallABI.SK_RECVFROM || op == M12.Abi.SyscallABI.SK_SENDMSG
+            || op == M12.Abi.SyscallABI.SK_RECVMSG || op == M12.Abi.SyscallABI.SK_GETSOCKNAME
+            || op == M12.Abi.SyscallABI.SK_GETPEERNAME)
+            return 1;
+        return 0;
+    }
+
+    /// <summary>Step 4.4: the data pointers of the calls the kernel serves
+    /// itself - a string to write, the out-words of a receive, a futex word,
+    /// an argv copy's buffer, a thread's stack and TCB, the exception-depth
+    /// word. Code addresses (a signal or exception handler, a thread's entry)
+    /// stay ints: they are checked against the program's image, below 1 GB.</summary>
+    private static int DataPointerArgs(int number, long op)
+    {
+        if (number == SYS_WRITE || number == SYS_WRITEERR || number == SYS_RECV
+            || number == M12.Abi.SyscallABI.SYS_FUTEX_WAIT || number == M12.Abi.SyscallABI.SYS_FUTEX_WAKE)
+            return 1;
+        if (number == SYS_PORT_RECV || number == SYS_GETARG || number == SYS_EX_HANDLER)
+            return 2;
+        // the VFS server's record buffer / parameter block (step 5: its memory
+        // is above 128 GB too)
+        if (number == SYS_VFS)
+            return 2;
+        if (number == SYS_PORT_CALL || number == SYS_PORT_REPLY_RECV)
+            return 4;
+        if (number == SYS_RECV_SHM)
+            return 7;
+        if (number == SYS_RECV_SHM_FROM || number == M12.Abi.SyscallABI.SYS_THREAD_CREATE)
+            return 6;
+        if (number == M12.Abi.SyscallABI.SYS_THREAD_CTL && (op == M12.Abi.ThreadABI.TC_SET_TCB || op == M12.Abi.ThreadABI.TC_CWD))
+            return 2;
+        // The sbrk heap is in the high window: the buffers a
+        // program takes from Heap.Alloc - SYS_DEV's parameter block, the
+        // console's read buffer, the signal calls' sets and actions, the
+        // uaccess test's buffer. They were below 1 GB (the heap was), and an
+        // int; now one above 128 GB was EFAULT ("no PCI config access").
+        if (number == SYS_DEV || number == SYS_UACCESS_TEST
+            || (number == SYS_CONSOLE && op == M12.Abi.SyscallABI.CON_READ))
+            return 2;
+        if (number == SYS_SIGACTION || number == SYS_SIGACTION_EX || number == SYS_SIGPROCMASK)
+            return 2 | 4;
+        if (number == SYS_SIGPENDING || number == SYS_SIGSUSPEND)
+            return 1;
+        // `test ipccontract`: PI_PROC 13's address in the child
+        if (number == SYS_INVARIANTS && op == M12.Abi.SyscallABI.PI_PROC)
+            return 4;
+        return 0;
+    }
+
+    /// <summary>Step 4.4: the buffer arguments of the file calls the VFS
+    /// server takes in 64 bits (the record's VR_A1..A3 are 8 bytes, VOP_COPYIN
+    /// / COPYOUT / CHECK take the client address whole). Bit 0 = arg1. Every
+    /// other argument stays an int (refused above if it is not one); the
+    /// multi-purpose calls (SYS_FDOP, SYS_PATHAT, SYS_SOCKCALL, SYS_TTY ...)
+    /// follow with their sub-operations.</summary>
+    private static int FileBufferArgs(int number)
+    {
+        if (number == SYS_READ || number == SYS_FWRITE || number == M12.Abi.SyscallABI.SYS_PREAD
+            || number == M12.Abi.SyscallABI.SYS_PWRITE || number == SYS_FSTAT64 || number == SYS_STAT64
+            || number == SYS_LSEEK64 || number == M12.Abi.SyscallABI.SYS_STAT_LINUX
+            || number == M12.Abi.SyscallABI.SYS_FSTAT_LINUX || number == M12.Abi.SyscallABI.SYS_GETDENTS64
+            || number == SYS_READDIR || number == M12.Abi.SyscallABI.SYS_NETIO
+            || number == SYS_BLK_READ || number == SYS_BLK_WRITE)
+            return 2;                    // (READDIR / NETIO / BLK_*: they were ints, a wide buffer EFAULT)
+        if (number == SYS_PIPE || number == M12.Abi.SyscallABI.SYS_PIPE2)
+            return 1;
+        // the FAT test calls' buffers (step 4.7: a C# program's arrays are
+        // above 128 GB) - the path is arg1, copied in
+        if (number == SYS_FAT_READ || number == SYS_FAT_LIST_DIR || number == SYS_FAT_READ_LEN
+            || number == SYS_FAT_WRITE_FILE)
+            return 2;
+        if (number == SYS_FAT_LIST)
+            return 1;
+        return 0;
+    }
+
+    private static long Dispatch(int number, long wide1, long wide2, long wide3)
+    {
+        // 64-bit plan step 4.1: an argument the call does not take whole and
+        // that is not an int's sign extension (an address above 2 GB, any
+        // upper half - int 0x81 only) is refused, never cut. Step 2 refused it
+        // in syscall.asm before the kernel (SYS_WIDE_REFUSED, no longer made).
+        int wa = WideArgs(number, wide1, wide2);
+        if (((wa & 1) == 0 && wide1 != (int)wide1) || ((wa & 2) == 0 && wide2 != (int)wide2)
+            || ((wa & 4) == 0 && wide3 != (int)wide3))
+            return Capability.Fail(Capability.EFAULT);
+        int arg1 = (int)wide1;
+        int arg2 = (int)wide2;
+        int arg3 = (int)wide3;
         if (number < 0 || number >= MAX_SYSCALL || Meta[number].valid == 0)
         {
             Terminal.WriteLine("[syscall] unknown");
@@ -497,21 +683,21 @@ public static class Syscall
             int slot = 0;
             if ((pm & 1) != 0)
             {
-                arg1 = CopyInPath(arg1, slot, pm & 16);
+                arg1 = CopyInPath(wide1, slot, pm & 16);
                 if (arg1 == -1)
                     return Capability.Fail(Capability.EFAULT);
                 slot = slot + 1;
             }
             if ((pm & 2) != 0)
             {
-                arg2 = CopyInPath(arg2, slot, pm & 32);
+                arg2 = CopyInPath(wide2, slot, pm & 32);
                 if (arg2 == -1)
                     return Capability.Fail(Capability.EFAULT);
                 slot = slot + 1;
             }
             if ((pm & 4) != 0)
             {
-                arg3 = CopyInPath(arg3, slot, pm & 64);
+                arg3 = CopyInPath(wide3, slot, pm & 64);
                 if (arg3 == -1)
                     return Capability.Fail(Capability.EFAULT);
             }
@@ -520,7 +706,7 @@ public static class Syscall
         int ptrArgIndex = Meta[number].ptrArgIndex;
         if (ptrArgIndex != 0)
         {
-            int ptrVal = ptrArgIndex == 1 ? arg1 : (ptrArgIndex == 2 ? arg2 : arg3);
+            long ptrVal = ptrArgIndex == 1 ? wide1 : (ptrArgIndex == 2 ? wide2 : wide3);
             int mustCheck = 1;
             if (Meta[number].ptrOptional != 0 && ptrVal == 0)
                 mustCheck = 0;
@@ -557,7 +743,13 @@ public static class Syscall
         if (number == M12.Abi.SyscallABI.SYS_NETIO && PCI.IsNetStack(pid) == 0)
             return Capability.Fail(Capability.EPERM);
         if (Process.FsIsFileSyscall(number) != 0)
-            return Process.FsForward(number, arg1, arg2, arg3, pm, M12.Abi.SyscallABI.VK_REQ);
+        {
+            // a buffer the server takes whole goes whole (step 4.4); a path is
+            // the kernel copy's address now, every other argument an int
+            int fb = (FileBufferArgs(number) | VfsWideArgs(number, wide1, wide2)) & ~pm;
+            return Process.FsForward(number, (fb & 1) != 0 ? wide1 : arg1, (fb & 2) != 0 ? wide2 : arg2,
+                (fb & 4) != 0 ? wide3 : arg3, pm, M12.Abi.SyscallABI.VK_REQ);
+        }
 
         if (number == SYS_WRITE)
         {
@@ -565,8 +757,8 @@ public static class Syscall
             // and resubmits the rest - console stream backpressure. A
             // redirected stdout (fd 1 open in the VFS server) goes there.
             if (Process.FsStdioRedirected(1) != 0)
-                return Process.FsForward(number, arg1, arg2, arg3, 0, M12.Abi.SyscallABI.VK_REQ);
-            return UserDriver.WriteUserString(arg1);
+                return Process.FsForward(number, wide1, arg2, arg3, 0, M12.Abi.SyscallABI.VK_REQ);
+            return UserDriver.WriteUserString(wide1);
         }
 
         if (number == SYS_EXIT)
@@ -594,7 +786,7 @@ public static class Syscall
             return IPC.Send(Process.SlotOfUserPid(arg1), arg2);
 
         if (number == SYS_RECV)
-            return IPC.Recv(arg1, arg2);
+            return IPC.Recv(wide1, arg2);
 
         if (number == SYS_SPAWN)
         {
@@ -611,20 +803,20 @@ public static class Syscall
             return IPC.PortSend(arg1, arg2);
 
         if (number == SYS_PORT_RECV)
-            return IPC.PortRecv(arg1, arg2);
+            return IPC.PortRecv(arg1, wide2);
 
         // arg1 = the send port << 16 + the receive port (16 bits each)
         if (number == SYS_PORT_CALL)
-            return IPC.PortCall((arg1 >> 16) & 0xFFFF, arg2, arg1 & 0xFFFF, arg3, 0);
+            return IPC.PortCall((arg1 >> 16) & 0xFFFF, arg2, arg1 & 0xFFFF, wide3, 0);
         if (number == SYS_PORT_REPLY_RECV)
-            return IPC.PortCall((arg1 >> 16) & 0xFFFF, arg2, arg1 & 0xFFFF, arg3, 1);
+            return IPC.PortCall((arg1 >> 16) & 0xFFFF, arg2, arg1 & 0xFFFF, wide3, 1);
 
         if (number == SYS_WAIT)
             return Process.Wait(Process.SlotOfUserPid(arg1));
         if (number == SYS_WAIT_EX)
             return Process.WaitEx(Process.SlotOfUserPid(arg1), arg2);
         if (number == SYS_EX_HANDLER)
-            return Process.SetExHandler(arg1, arg2);
+            return Process.SetExHandler(arg1, wide2);
 
 
         if (number == SYS_CLEAR)
@@ -651,21 +843,10 @@ public static class Syscall
         if (number == SYS_MEMTOTAL)
             return Memory.InstalledFrames;
 
+        // all 64 bits (both doors give the program the whole rax): it was
+        // cut to an int, negative after 24.8 days
         if (number == SYS_UPTIME)
-            // Clock.NowMs() is a 64-bit millisecond
-            // count internally (Core/SMP/Clock.cs) - but the
-            // syscall return channel itself is still a single 32-bit eax,
-            // same as every other syscall in this ABI (see docs/
-            // SyscallABI.md - widening that convention is a separate,
-            // much bigger change, not a side effect of this fix). This
-            // explicit truncation is a deliberate, documented ABI
-            // boundary, not a regression: Sys.Uptime() still wraps at the
-            // ~24.8-day mark for USERSPACE callers, but the bug that
-            // actually mattered - the KERNEL's own Sleep/scheduler
-            // deadline comparisons silently breaking at that same mark -
-            // is fixed, since those now compare real 64-bit values that
-            // never reach this cast at all.
-            return (int)Clock.NowMs();
+            return Clock.NowMs() + (Process.GetCurrentId() == uptimeShiftPid ? uptimeShiftMs : 0);
 
         if (number == SYS_GET_STACK_TOP)
             return Process.GetUserStackTop();
@@ -678,7 +859,7 @@ public static class Syscall
         }
 
         if (number == SYS_SBRK)
-            return Process.Sbrk(arg1);
+            return Process.Sbrk(wide1);                  // the delta and the break whole
 
         if (number == SYS_GETPPID)
             return Process.UserPidOfSlot(Process.GetPpid());
@@ -686,18 +867,34 @@ public static class Syscall
         if (number == SYS_SLEEP)
             return Process.Sleep(arg1);
 
+        // (the GC range: Process.ProtectRange and VMA.Munmap refuse it, EPERM,
+        // for this door and the LAL's alike)
         if (number == SYS_PROTECT)
-            return Process.Protect(arg1, arg2);
+            return Process.Protect(wide1, arg2);         // the address whole (WideArgs)
 
+        // the lengths whole (they were ints, at most 2 GiB)
         if (number == SYS_MMAP)
-            return VMA.Mmap(arg1, arg2, arg3);
+            return VMA.Mmap(wide1, arg2, arg3);
 
         if (number == SYS_MUNMAP)
-            return VMA.Munmap(arg1, arg2);
+            return VMA.Munmap(wide1, wide2);
 
-        // MAP_FIXED_NOREPLACE: the C# runtime's GC heap grows in place
+        // MAP_FIXED_NOREPLACE, the address whole, and so the result (the high
+        // window - step 4.3); not in the GC range: SYS_GC_MAP is the runtime's
         if (number == SYS_MMAP_FIXED)
-            return VMA.MmapFixed(arg1, arg2, arg3, 1);
+            return VMA.MmapFixed(wide1, wide2, arg3, 1);
+        if (number == M12.Abi.SyscallABI.SYS_GC_MAP)
+            return VMA.GcMap(wide1, wide2);
+        if (number == M12.Abi.SyscallABI.SYS_FUTEX_WAIT)
+            return Process.NativeFutexWait(wide1, arg2, arg3);
+        if (number == M12.Abi.SyscallABI.SYS_FUTEX_WAKE)
+            return Process.NativeFutexWake(wide1, arg2);
+        if (number == M12.Abi.SyscallABI.SYS_THREAD_CTL)
+            return Process.ThreadControl(arg1, wide2, arg3);
+        if (number == M12.Abi.SyscallABI.SYS_THREAD_CREATE)
+            return Process.CreateNativeThread(arg1, wide2, wide3);
+        if (number == M12.Abi.SyscallABI.SYS_THREAD_EXIT)
+            return Process.ExitNativeThread();
 
         if (number == SYS_FORK)
         {
@@ -711,14 +908,14 @@ public static class Syscall
         if (number == SYS_SIGNAL)
             return Process.SysSignal(arg1, arg2);
         if (number == SYS_SIGACTION)
-            return Process.SysSigAction(arg1, arg2, arg3);
+            return Process.SysSigAction(arg1, wide2, wide3);
         if (number == SYS_KILLSIG)
             return Process.SendSignal(Process.SlotOfUserPid(arg1), arg2);
         if (number == SYS_SIGRETURN)
             return Process.SigReturn();
 
         if (number == SYS_EXEC || number == SYS_EXECV || number == SYS_EXECVE)
-            return Exec(number, arg1, arg2, arg3, pm);
+            return Exec(number, arg1, wide2, wide3, pm);
 
         if (number == SYS_MEM_VERIFY)
             return Memory.Verify();
@@ -727,12 +924,12 @@ public static class Syscall
             return Process.CheckWaitInvariants();
 
         if (number == SYS_VFS)
-            return Process.FsServe(arg1, arg2);
+            return Process.FsServe(arg1, wide2);
 
         if (number == SYS_NOTIFY_WAIT)
             return Process.NotifyWait(arg1);
         if (number == SYS_DEV)
-            return PCI.Op(arg1, arg2);
+            return PCI.Op(arg1, wide2);
         if (number == SYS_IRQ_BIND)
             return UserDriver.IrqBind(arg1);
         if (number == SYS_IOPORT)
@@ -740,7 +937,7 @@ public static class Syscall
         if (number == SYS_MAP_DEVICE)
             return VMA.MapDevice((long)(uint)arg1 | ((long)(uint)arg3 << 32), arg2);   // arg3: the address's high half (a framebuffer above 4 GB)
         if (number == SYS_CONSOLE)
-            return UserDriver.Console(arg1, arg2, arg3);
+            return UserDriver.Console(arg1, arg2, arg3, wide2);
         if (number == SYS_CAP_GRANT)
             return Capability.Grant(Process.SlotOfUserPid(arg1), arg2);
         if (number == SYS_CAP_INFO)
@@ -753,19 +950,19 @@ public static class Syscall
         if (number == SYS_WP_TEST)
             return WpTest(arg1, arg2, arg3);
         if (number == SYS_UACCESS_TEST)
-            return UaccessTest(arg1, arg2, arg3);
+            return UaccessTest(arg1, wide2, arg3);
         if (number == SYS_FRAME_TEST)
             return FrameTest(arg1, arg2);
         if (number == SYS_SIGACTION_EX)
-            return Process.SysSigActionEx(arg1, arg2, arg3);
+            return Process.SysSigActionEx(arg1, wide2, wide3);
         if (number == SYS_SIGPROCMASK)
-            return Process.SysSigProcMask(arg1, arg2, arg3);
+            return Process.SysSigProcMask(arg1, wide2, wide3);
         if (number == SYS_SIGPENDING)
-            return Process.SysSigPending(arg1);
+            return Process.SysSigPending(wide1);
         if (number == SYS_SIGSUSPEND)
-            return Process.SysSigSuspend(arg1);
+            return Process.SysSigSuspend(wide1);
         if (number == SYS_INVARIANTS)
-            return Invariants(arg1, arg2, arg3);
+            return Invariants(arg1, arg2, arg3, wide3);
 
         if (number == SYS_TERM_TEST)
             return Terminal.SelfTest();
@@ -795,7 +992,7 @@ public static class Syscall
             return Process.GetArgc();
 
         if (number == SYS_GETARG)
-            return Process.GetArg(arg1, arg2, arg3);
+            return Process.GetArg(arg1, wide2, arg3);
 
         if (number == SYS_GETUID)
             return Capability.GetUid(Process.GetCurrentId());
@@ -809,8 +1006,8 @@ public static class Syscall
         if (number == SYS_WRITEERR)
         {
             if (Process.FsStdioRedirected(2) != 0)
-                return Process.FsForward(number, arg1, arg2, arg3, 0, M12.Abi.SyscallABI.VK_REQ);
-            return UserDriver.WriteUserString(arg1);
+                return Process.FsForward(number, wide1, arg2, arg3, 0, M12.Abi.SyscallABI.VK_REQ);
+            return UserDriver.WriteUserString(wide1);
         }
 
         if (number == SYS_REGISTER_ENTRY)
@@ -832,10 +1029,10 @@ public static class Syscall
             return IPC.SendShm(Process.SlotOfUserPid(arg1), arg2, arg3);
 
         if (number == SYS_RECV_SHM)
-            return IPC.RecvShm(arg1, arg2, arg3);
+            return IPC.RecvShm(wide1, wide2, wide3);
 
         if (number == SYS_RECV_SHM_FROM)
-            return IPC.RecvShmFrom(arg1, arg2, arg3);
+            return IPC.RecvShmFrom(arg1, wide2, wide3);
 
         Terminal.WriteLine("[syscall] Unknown");
         return Capability.Fail(Capability.ENOSYS);
@@ -849,15 +1046,15 @@ public static class Syscall
     /// exactly as before. A spawned child gets its fds from the server
     /// (FsOnSpawn - inherited fd).
     /// </summary>
-    private static int Exec(int number, int arg1, int arg2, int arg3, int pm)
+    private static int Exec(int number, int arg1, long arg2, long arg3, int pm)
     {
         if (number != SYS_EXECVE)
             Process.FsBarrier(number);
-        int argv = 0;
+        long argv = 0;
         if (number != SYS_EXEC)
             argv = arg2;
-        // execv / execve: arg3 = envp (4-byte pointers; 0 = the default
-        // environment) - for both stagings of this call
+        // execv / execve: arg3 = envp (8-byte pointers since step 4.6; 0 =
+        // the default environment) - for both stagings of this call
         Process.SetNativeEnvp(number != SYS_EXEC ? arg3 : 0);
         int argErr = Process.ExecArgsError(arg1, argv);
         if (argErr != 0)
@@ -954,7 +1151,7 @@ public static class Syscall
     /// <summary>Copy one user path into kernel path buffer `slot`: the
     /// buffer's address, 0 for an allowed NULL, or -1 (EFAULT: unreadable,
     /// or no NUL within UserAccess.MaxStringLen bytes).</summary>
-    private static int CopyInPath(int userPath, int slot, int nullAllowed)
+    private static int CopyInPath(long userPath, int slot, int nullAllowed)
     {
         if (userPath == 0 && nullAllowed != 0)
             return 0;
@@ -968,10 +1165,10 @@ public static class Syscall
     }
 
     /// <summary>SYS_INVARIANTS - see its constant above. Read-only.</summary>
-    private static int Invariants(int op, int a, int b)
+    private static int Invariants(int op, int a, int b, long bw)
     {
         if (op == M12.Abi.SyscallABI.PI_CHECK)
-            return Process.CheckWaitInvariants() + Scheduler.Verify();
+            return Process.CheckWaitInvariants() + Scheduler.Verify() + Process.ReapsInUse() + Bkl.Cr3Wrong();
         if (op == M12.Abi.SyscallABI.PI_FORKS)
             return Process.ForkChecks();
         if (op == M12.Abi.SyscallABI.PI_FORK_BUGS)
@@ -1005,7 +1202,7 @@ public static class Syscall
         if (op == M12.Abi.SyscallABI.PI_IRQ)
             return InterruptController.Info(a, b);
         if (op == M12.Abi.SyscallABI.PI_PROC)
-            return Process.RegistryInfo(a, b);
+            return Process.RegistryInfo(a, bw);       // (13: an address, whole)
         if (op == M12.Abi.SyscallABI.PI_SMP)
             return SMP.Info(a, b);
         if (op == M12.Abi.SyscallABI.PI_PC_WRAP)
@@ -1061,7 +1258,7 @@ public static class Syscall
     /// never a kernel fault. Not privileged: it touches only the caller's
     /// own user windows (UserCopy's range check) and a kernel buffer.
     /// </summary>
-    private static int UaccessTest(int op, int addr, int len)
+    private static int UaccessTest(int op, long addr, int len)
     {
         if (uaTestBuf == 0)
             uaTestBuf = Memory.AllocFrame();
@@ -1115,6 +1312,13 @@ public static class Syscall
 
     private static int wpProbeFaults;
 
+    /// <summary>One ring-0 byte store to addr whose page fault is recovered
+    /// (x64.asm + isr.asm's one-entry exception table): 0 = written,
+    /// 1 = faulted. Proves that CR0.WP stops the
+    /// kernel at a read-only page. Any other faulting kernel store panics.</summary>
+    [Native(TargetArchitecture.X64, "m12_x64_wp_probe_write")]
+    private static extern int WpProbeWrite(int addr, int value);
+
     /// <summary>
     /// SYS_WP_TEST - see its constant above. WP_PROBE does ONE ring-0 byte
     /// store into the caller's own page, the way a buggy kernel path that
@@ -1129,7 +1333,7 @@ public static class Syscall
     private static int WpTest(int op, int addr, int value)
     {
         int wp = 0;
-        if ((X64.ReadCR0() & X64.CR0_WP) != 0)
+        if ((X64.ReadCR0() & Paging.CR0_WP) != 0)
             wp = 1;
         if (op == M12.Abi.SyscallABI.WP_STATUS)
             return wp;
@@ -1145,14 +1349,14 @@ public static class Syscall
             return Paging.IsCowPage(addr);
         if (wp == 0)
             return Capability.Fail(Capability.EPERM);
-        int faulted = X64.WpProbeWrite(addr, value & 255);
+        int faulted = WpProbeWrite(addr, value & 255);
         if (faulted != 0)
             wpProbeFaults = wpProbeFaults + 1;
         return faulted;
     }
 
     /// <summary>SYS_VMA_INFO - see its constant above.</summary>
-    private static int VmaInfo(int what)
+    private static long VmaInfo(int what)
     {
         int self = Process.GetCurrentId();
         if (what == 0)

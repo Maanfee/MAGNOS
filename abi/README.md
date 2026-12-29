@@ -9,6 +9,10 @@ is written down **once**, here. Nothing else may hold its own copy.
 | `KernelConstants.inc` | `MAX_PROCESSES`, identity-map size, kernel-stack window, page sizes | `process.asm`, `boot.asm`, `isr.asm`; C# `Process`, `Paging`, `Memory`, `KernelStacks` |
 | `ProcessContext.inc` | saved-context slot layout (`CTX_*`), GDT selectors | `process.asm`, `gdt.asm`, `idt.asm` |
 | `MemoryLayout.inc` | kernel load address, user address-space windows | `build.sh` (linker scripts), C# `AddressSpace`, `VmaDevice`, `ElfFuzz` |
+| `GcABI.inc` | the garbage collector's record formats (block header, layouts, static roots, frame maps) and its version | `lib/M12.GC/X64/*.asm`, `runtime.asm`, `user_gc_runtime.asm`; C# M12AOT (`GcMetadataGenerator`). `X64CodeGenerator.EmitFrameMap` writes the frame maps in this order - change both together, and `GC_ABI_VERSION` |
+| `ObjectABI.inc` | the layouts of objects, type descriptors, arrays, strings, delegates and exceptions | C# M12AOT (`CodeGen/ObjectLayout.cs`: `ObjectModel`, the backend), `M12.CoreLib` (`Bcl`, `Reflection`) |
+| `ReflectionABI.inc` | the reflection tables: a type, its methods, parameters, fields and properties; their flags and the value kinds | C# M12AOT (`Metadata/ReflectionTables.cs`, `ReflectionMetadataCollector.cs`), `M12.CoreLib/Reflection` |
+| `ThreadABI.inc` | a C# thread's control block (`TCB_*`, at fs:0) and the `SYS_THREAD_CTL` operations | `user_sys.asm`, `user_gc_runtime.asm`; C# M12AOT, `M12.CoreLib/Threading`, `NativeThread.cs` |
 | `SyscallABI.inc` | syscall numbers, errno, open/mmap/prot flags, capabilities, signals, sub-op codes of the driver/diagnostic syscalls | `user_sys.asm`, C# `Syscall`, `Sys`, `Capability`, `UserDriver`, ... |
 
 ## How each side reads it
@@ -16,7 +20,8 @@ is written down **once**, here. Nothing else may hold its own copy.
 - **NASM**: `%include "SyscallABI.inc"` (the build stages `abi/*.inc` next to
   the asm files: `build/Check-Deterministic.ps1`, the Bootstrapper's
   "Copy to WSL").
-- **C#**: `abi/Abi.targets` (imported by `M12.Kernel.csproj` and
+- **C#**: `abi/Abi.targets` (imported by `M12.Kernel.csproj`,
+  `M12.AOT.csproj`, `CompilerTests.Host.csproj` and
   `M12.User.csproj`) generates `obj/AbiContract.g.cs` before every compile:
   one `public static class <FileName>` per `.inc` in namespace `M12.Abi`, e.g.
   `M12.Abi.SyscallABI.SYS_WRITE`. Existing C# names stay as references:
@@ -31,6 +36,8 @@ is written down **once**, here. Nothing else may hold its own copy.
 - `value` is a decimal or `0x` hex number, or an expression of numbers and
   names defined **earlier in the same file** using `+ - * / << >> | & ~ ( )`
   (valid NASM and valid C#). Values the linker needs stay plain numbers.
+- A value past `int.MaxValue` (or an expression using such a name) becomes a
+  C# `long`; every other value an `int`.
 - Comment lines directly above a `%define` become its C# `<summary>`.
 - Names starting with `ABI_` are include guards (not exported).
 - Never renumber a released syscall; add new ones at the end of the list and

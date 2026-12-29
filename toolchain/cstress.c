@@ -15,7 +15,11 @@
  *      EFAULT with nothing done; never both, never silently more
  *   6  glibc paths a real program uses: stdio files, qsort / bsearch,
  *      strtod / printf of doubles, setjmp / longjmp, setenv / getenv,
- *      strftime(gmtime), realloc / calloc, atexit (in a child) */
+ *      strftime(gmtime), realloc / calloc, atexit (in a child)
+ *   7  (M12) the process at its limit of mappings (1024): MAP_FIXED over the
+ *      middle of a mapping, which needs two rows more, with one free -
+ *      ENOMEM with the old mapping and its bytes whole; one that needs no
+ *      row more still works on a full table */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -33,7 +37,7 @@
 #include <unistd.h>
 
 /* Every CHECK marks its group as run; main verifies all CSTRESS_GROUPS ran. */
-#define CSTRESS_GROUPS 6
+#define CSTRESS_GROUPS 7
 static unsigned long long groups_seen;
 #define CHECK(n, cond) do { groups_seen |= 1ULL << (n); if (!(cond)) { printf("cstress: check %d failed: %s (errno %d)\n", (n), #cond, errno); return (n); } } while (0)
 
@@ -154,9 +158,10 @@ static int invalid_inputs(void)
     errno = 0;
     CHECK(1, raw6(SYS_wait4, hi | 0xffffffffL, 0, hi | WNOHANG, 0, 0, 0) == -ECHILD);   /* pid -1 */
     void *g = (void *)raw6(SYS_mmap, 0, PG, hi | PROT_READ | PROT_WRITE, hi | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if ((long)g <= 0 || (long)g >= 0x80000000L)
+    /* a user address (on M12 above 128 GB since step 4.10 of the 64-bit plan) */
+    if ((long)g <= 0 || (long)g >= 0x800000000000L || ((long)g & (PG - 1)) != 0)
         printf("cstress: mmap with upper-half garbage returned %ld\n", (long)g);
-    CHECK(1, (long)g > 0 && (long)g < 0x80000000L);
+    CHECK(1, (long)g > 0 && (long)g < 0x800000000000L && ((long)g & (PG - 1)) == 0);
     ((char *)g)[0] = 1;
     CHECK(1, raw6(SYS_mprotect, (long)g, PG, hi | PROT_READ, 0, 0, 0) == 0 && raw6(SYS_munmap, (long)g, PG, 0, 0, 0, 0) == 0);
     CHECK(1, raw6(SYS_close, hi | 12345, 0, 0, 0, 0, 0) == -EBADF);
@@ -390,9 +395,12 @@ static int half_done(void)
     close(fd);
     unlink("/TMP/CSTRESS.TMP");                    /* /TMP (RamFS) holds 8 files: leave none */
     CHECK(5, mprotect(m + PG, PG, PROT_READ | PROT_WRITE) == 0 && munmap(m, 2 * PG) == 0);
-    /* mmap that cannot fit: ENOMEM and no half-made mapping left behind */
+    /* mmap that cannot fit: ENOMEM and no half-made mapping left behind -
+     * 2 GB with MAP_32BIT (0x40: the low window, ~256 MB on M12; Linux's
+     * first 2 GB hold the program too) - without it the mapping fits on M12
+     * since step 4.10 of the 64-bit plan (a 64 GB window above 128 GB) */
     errno = 0;
-    CHECK(5, mmap(NULL, 0x7ff00000, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED && errno == ENOMEM);
+    CHECK(5, mmap(NULL, 0x7ff00000, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | 0x40, -1, 0) == MAP_FAILED && errno == ENOMEM);
     char *after = mmap(NULL, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(5, after != MAP_FAILED && munmap(after, PG) == 0);
     return 0;
@@ -470,6 +478,54 @@ static int real_program(void)
     return 0;
 }
 
+#define MAX_MAPS 1100
+static char *maps[MAX_MAPS];
+
+static int full_table(void)
+{
+    /* neighbours of one protection are one row (as on Linux): m stands
+     * between PROT_NONE pages, the others alternate, what is put into m
+     * is read-only */
+    const int rw = PROT_READ | PROT_WRITE, ro = PROT_READ, pa = MAP_PRIVATE | MAP_ANONYMOUS;
+    char *b = mmap(NULL, 5 * PG, PROT_NONE, pa, -1, 0);
+    CHECK(7, b != MAP_FAILED);
+    char *m = b + PG;
+    CHECK(7, mprotect(m, 3 * PG, rw) == 0);
+    for (int i = 0; i < 3; i++)
+        m[i * PG] = (char)(i + 1);
+    int n = 0;
+    while (n < MAX_MAPS) {
+        errno = 0;
+        char *p = mmap(NULL, PG, n & 1 ? rw : ro, pa, -1, 0);
+        if (p == MAP_FAILED)
+            break;
+        maps[n++] = p;
+    }
+    int e = errno;
+    CHECK(7, n > 0 && n < MAX_MAPS && e == ENOMEM);              /* the table is full */
+    CHECK(7, munmap(maps[--n], PG) == 0);                        /* one row free */
+    errno = 0;
+    char *f = mmap(m + PG, PG, ro, pa | MAP_FIXED, -1, 0);       /* needs two */
+    e = errno;
+    CHECK(7, f == MAP_FAILED && e == ENOMEM);
+    CHECK(7, madvise(m, 3 * PG, MADV_NORMAL) == 0);              /* mapped whole */
+    CHECK(7, m[0] == 1 && m[PG] == 2 && m[2 * PG] == 3);
+    m[PG] = 7;
+    CHECK(7, m[PG] == 7);
+    CHECK(7, mmap(m, PG, ro, pa | MAP_FIXED, -1, 0) == m);       /* its first page: one row more */
+    CHECK(7, m[0] == 0 && m[PG] == 7 && m[2 * PG] == 3);
+    errno = 0;
+    f = mmap(NULL, PG, rw, pa, -1, 0);
+    CHECK(7, f == MAP_FAILED && errno == ENOMEM);                /* full again */
+    CHECK(7, mmap(m, 3 * PG, rw, pa | MAP_FIXED, -1, 0) == m);   /* the whole of it: a row fewer */
+    CHECK(7, m[0] == 0 && m[PG] == 0 && m[2 * PG] == 0);
+    CHECK(7, munmap(b, 5 * PG) == 0);
+    printf("cstress: 7 %d mappings until ENOMEM\n", n + 1);
+    while (n > 0)
+        CHECK(7, munmap(maps[--n], PG) == 0);
+    return 0;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -482,6 +538,7 @@ int main(void)
     if ((r = fork_signals()) != 0) return r;
     if ((r = half_done()) != 0) return r;
     if ((r = real_program()) != 0) return r;
+    if ((r = full_table()) != 0) return r;
     unsigned long long want = ((1ULL << (CSTRESS_GROUPS + 1)) - 1) & ~1ULL;
     if (groups_seen != want) {
         printf("cstress: groups run %llx, expected %llx\n", groups_seen, want);

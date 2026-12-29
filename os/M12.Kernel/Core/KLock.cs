@@ -35,8 +35,8 @@ public static class KLock
     public const int RunTime = 6;        // the running time's two words (Clock.NoteAlive: the timer interrupt, a leaf)
     public const int Slots = 8;
 
-    private static int[] held;          // [slot] depth, changed only by the CPU holding it
-    private static int[] word;          // [slot] its spinlock (SpinLock.Create), null before UseSpinLocks
+    private static int[]? held;          // [slot] depth, changed only by the CPU holding it
+    private static int[]? word;          // [slot] its spinlock (SpinLock.Create), null before UseSpinLocks
     private static int nested;          // acquisitions of a slot already held - must stay 0
     private static int lastNested;      // its slot + 1
 
@@ -72,7 +72,7 @@ public static class KLock
     /// twice - on SMP that would spin forever.</summary>
     public static int Acquire(int slot)
     {
-        int flags = X64.SaveFlagsAndCli();
+        int flags = M12.Arch.Common.X64.SaveFlagsAndCli();
         if (held == null)
             held = new int[Slots];
         if (slot >= 0 && slot < Slots)
@@ -100,7 +100,7 @@ public static class KLock
             if (held[slot] == 0 && word != null)
                 SpinLock.Release(word[slot]);
         }
-        X64.RestoreFlags(flags);
+        M12.Arch.Common.X64.RestoreFlags(flags);
     }
 
     /// <summary>How often a held slot was taken again (a would-be SMP

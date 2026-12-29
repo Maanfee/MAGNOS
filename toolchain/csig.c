@@ -547,14 +547,14 @@ static int group_lifecycle(void)
     int n = fill_table(kids, 1100);
     int full_errno = errno;
     printf("csig: %d children until fork failed (errno %d)\n", n, full_errno);
-    CHECK(5, n > 900 && n < 1024 && full_errno == EAGAIN);
     for (int i = 0; i < n; i++)
-        kill(kids[i], SIGKILL);
+        kill(kids[i], SIGKILL);             /* before any check: left alive they keep their memory */
     int reaped = 0;
     for (int i = 0; i < n; i++)
         if (waitpid(kids[i], &st, 0) == kids[i] && WIFSIGNALED(st))
             reaped++;
     CHECK(5, reaped == n);
+    CHECK(5, n > 900 && n < 1024 && full_errno == EAGAIN);
     long m3 = free_ram();
     int n2 = fill_table(kids, 1100);
     for (int i = 0; i < n2; i++)

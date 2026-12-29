@@ -3,7 +3,8 @@ namespace M12.Kernel;
 /// <summary>
 /// The process registry - step 2 of moving from a fixed process table to a
 /// list (docs/EN/ProcessList.md). Every slot in use (a process, a thread) has
-/// its control block in `live`, a Platform.CoreLib.List, and a Pid there:
+/// its control block in `live`, a List (corlib's List<T>, which M12AOT maps to
+/// lib/M12.CoreLib/List.cs), and a Pid there:
 ///   - Pids come from a counter of their own, not from the slot: the first
 ///     process (Init) gets 1, every later one the next number; after PidMax
 ///     the counter starts again at 2 and skips every Pid still registered -
@@ -11,7 +12,7 @@ namespace M12.Kernel;
 ///   - registration follows SetState: EMPTY -> any registers, any -> EMPTY
 ///     (the reap) unregisters - the one transition every creation path and
 ///     the reap already go through;
-///   - FindByPid looks the Pid up in an IntMap (Platform.CoreLib, O(1) - it
+///   - FindByPid looks the Pid up in an IntMap (M12.CoreLib, O(1) - it
 ///     was a walk of the list); hot paths keep the object and never search.
 /// Step 3, the boundary: user space names processes by Pid only. A syscall
 /// turns a Pid into the slot (SlotOfUserPid) and a slot it hands out into
@@ -26,15 +27,15 @@ public static partial class Process
 {
     public const int PidMax = 32768;            // the counter wraps here (Linux's default pid_max)
 
-    private static Platform.CoreLib.List<ProcessControlBlock> live;
-    private static Platform.CoreLib.IntMap<ProcessControlBlock> byPid;   // Pid -> its object (FindByPid, O(1))
+    private static List<ProcessControlBlock> live;
+    private static M12.CoreLib.IntMap<ProcessControlBlock> byPid;   // Pid -> its object (FindByPid, O(1))
     private static int nextPid;
     private static int registryBugs;            // a slot registered twice / unregistered unknown: never expected
 
     private static void RegistryInit()
     {
-        live = new Platform.CoreLib.List<ProcessControlBlock>(SLOTS_AT_BOOT);
-        byPid = new Platform.CoreLib.IntMap<ProcessControlBlock>(SLOTS_AT_BOOT);
+        live = new List<ProcessControlBlock>(SLOTS_AT_BOOT);
+        byPid = new M12.CoreLib.IntMap<ProcessControlBlock>(SLOTS_AT_BOOT);
         nextPid = 1;
         registryBugs = 0;
     }
@@ -283,8 +284,9 @@ public static partial class Process
     /// 12 the deferred kills (KillInfo: inject StopGroup failures - admin -,
     /// pending now, deferred since boot), 14 / 13 a pending sender write
     /// left in a blocked child of the caller (IPC.TestPendingSender - admin).</summary>
-    public static int RegistryInfo(int what, int arg)
+    public static int RegistryInfo(int what, long argW)
     {
+        int arg = (int)argW;                     // (13: the address whole, argW)
         if (what == 0)
             return live.Count;
         if (what == 1)
@@ -337,7 +339,7 @@ public static partial class Process
             pendingTestChild = -1;
             if (t < 0 || Table[t].Parent != me || Table[t].State != STATE_BLOCKED)
                 return Capability.Fail(Capability.ESRCH);
-            return IPC.TestPendingSender(t, arg, nextPid);
+            return IPC.TestPendingSender(t, argW, nextPid);
         }
         if (what == 6)
         {

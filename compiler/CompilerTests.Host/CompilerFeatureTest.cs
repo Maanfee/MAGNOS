@@ -654,8 +654,8 @@ public static class CompilerFeatureTest
     {
         string fa = "سلام دنیا";
         string mixed = "M12 - تست";
-        Check(601, CT.Text("???? ????"), CT.Text(fa));
-        Check(602, CT.Text("M12 - ???"), CT.Text(mixed));
+        Check(601, 9, fa.Length);
+        Check(602, 0x62A, mixed[6]);
         Check(603, 120, Sum15(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1));
         Check(604, 680, Sum15(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0) + Sum15(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1));
         var w = new Wide16(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
@@ -1152,7 +1152,7 @@ public static class CompilerFeatureTest
     }
 
     // --------------------------------------------------------------- 14xx
-    // $"..." (Platform.CoreLib's DefaultInterpolatedStringHandler) and
+    // $"..." (M12.CoreLib's DefaultInterpolatedStringHandler) and
     // String.Concat (`a + b`, and $"..." whose holes are all strings)
     private static void Interpolation()
     {

@@ -226,7 +226,7 @@ m12_Process_SetContextEntry:
     jmp m12_Process_FpuInit           ; ecx = pid: a fresh context starts with a clean FPU/SSE state
 
 ; ------------------------------------------------------------
-; SaveFullContext(rip, rsp, rflags, stackPtr)  ecx=rip edx=rsp r8d=rflags r9=stackPtr
+; SaveFullContext(rip, rsp, rflags, stackPtr)  rcx=rip rdx=rsp r8d=rflags r9=stackPtr
 ; Called from timer_isr_stub (irq.asm) and syscall_stub (syscall.asm),
 ; exactly when a user-mode process takes an interrupt/syscall. rip/rsp/rflags
 ; come directly from the interrupt frame; stackPtr (r9) points to the 10
@@ -256,10 +256,8 @@ m12_Process_SaveFullContext:
     mov ebx, eax
     AREA rdi, rbx
 
-    mov eax, ecx
-    mov [rdi + CTX_RIP], rax
-    mov eax, edx
-    mov [rdi + CTX_RSP], rax
+    mov [rdi + CTX_RIP], rcx          ; whole (64-bit plan step 4.5: a C# thread's
+    mov [rdi + CTX_RSP], rdx          ; stack is above 4 GB - cut, it came back elsewhere)
     mov eax, r8d
     mov [rdi + CTX_RFLAGS], rax
 
@@ -448,7 +446,8 @@ m12_cpu_idle_switch:
     jmp .halt
 
 ; ------------------------------------------------------------
-; ProcessSetReturnValue(pid, value)  ecx=pid edx=value
+; ProcessSetReturnValue(pid, value)  ecx=pid rdx=value (long: the whole rax -
+; a shm address in the high window, a -1 sign-extended)
 ; Directly modifies the CTX_RAX value in a process's saved context - this
 ; process is not necessarily running (usually it's another BLOCKED process
 ; that we're waking up with send()). When it later actually resumes with
@@ -460,8 +459,7 @@ m12_cpu_idle_switch:
 m12_Process_ProcessSetReturnValue:
     mov eax, ecx
     AREA rdi, rax
-    mov eax, edx
-    mov [rdi + CTX_RAX], rax
+    mov [rdi + CTX_RAX], rdx
     ret
 
 ; ------------------------------------------------------------
@@ -512,7 +510,9 @@ m12_Process_ContextAddr:
     ret
 
 ; ------------------------------------------------------------
-; SetContextForSignal(pid, rip, rsp, sigArg)  ecx=pid edx=rip r8d=rsp r9d=sigArg
+; SetContextForSignal(pid, rip, rsp, sigArg)  ecx=pid rdx=rip (whole: a LAL handler
+; in mmapped code - step 4.10) r8=rsp (whole: a LAL handler's frame is on the
+; program's own stack, anywhere - step 4.8) r9d=sigArg
 ; Signals: narrowly overwrites ONLY CTX_RIP/CTX_RSP/CTX_RCX in a process's
 ; saved context - unlike SetContextEntry above (which ALSO zeroes every
 ; GPR, correct only for a brand-new process that has never run), this
@@ -529,10 +529,8 @@ m12_Process_ContextAddr:
 m12_Process_SetContextForSignal:
     mov eax, ecx
     AREA rdi, rax
-    mov eax, edx
-    mov [rdi + CTX_RIP], rax
-    mov eax, r8d
-    mov [rdi + CTX_RSP], rax
+    mov [rdi + CTX_RIP], rdx
+    mov [rdi + CTX_RSP], r8
     mov eax, r9d
     mov [rdi + CTX_RCX], rax
     ret

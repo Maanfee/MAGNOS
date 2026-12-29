@@ -31,7 +31,7 @@ public static class Kernel
         // stay off until X64.Sti() below.
         InterruptController.Initialize();
         // No ISA line is switched on: the PS/2 keyboard's (1) went with its
-        // driver (2026-11-23; the keyboard is USB). The timer is the local
+        // driver (the keyboard is USB). The timer is the local
         // APIC's (Timer.Initialize); device lines are their drivers' (SYS_DEV).
 
         Memory.Initialize();
@@ -45,6 +45,8 @@ public static class Kernel
         // device windows of the identity map uncached - before any address
         // space copies it and before the APs run on it
         PciConfig.Initialize();
+        // a framebuffer past the identity map, for the kernel's own last message
+        PanicScreen.InitializeHigh();
         // The CPUs (MADT + this CPU's x2APIC ID) and one area each - frames,
         // so after Memory. Stage 1 of docs/EN/SmpPlan.md: the APs are not started.
         SMP.Discover();
@@ -64,13 +66,9 @@ public static class Kernel
         // CR0.WP (set by boot.asm with CR0.PG) is what makes a ring-0 write
         // to a read-only / copy-on-write user page fault instead of going
         // through. Never run without it.
-        if ((X64.ReadCR0() & X64.CR0_WP) == 0)
+        if ((M12.Arch.Common.X64.ReadCR0() & Paging.CR0_WP) == 0)
         {
-            Terminal.WriteLine("Kernel: CR0.WP is not set - refusing to run");
-            while (true)
-            {
-                X64.Hlt();
-            }
+            PanicScreen.Stop("Kernel: CR0.WP is not set - refusing to run");
         }
         // The syscall path-argument buffers (UserAccess.PathArgBuffer):
         // allocated now, from low memory - their addresses are handed to
@@ -102,11 +100,8 @@ public static class Kernel
         // (GC): must come after every subsystem above that owns a
         // heap-managed static field (Process/Scheduler/Capability's arrays via
         // Process.Initialize(), Ipc's mailboxes/ports, VFS/Block's tables) -
-        // RegisterStaticRoots() snapshots whichever pointer is in each field
-        // *right now*; calling it earlier would register roots pointing at
-        // still-zero fields and miss the real arrays entirely. See Gc.cs and
-        // GarbageCollectorCodeGenerator.EmitStaticRootRegistration for why this
-        // step is mandatory (not optional) before Gc.Collect() is ever called.
+        // from here on an allocation may collect on its own (Gc.cs).
+        // Mandatory before Gc.Collect(): without roots it frees everything.
         Gc.Init();
         Gc.RegisterStaticRoots();
         Terminal.Write("GC: roots registered=");
@@ -123,7 +118,7 @@ public static class Kernel
 
         // Init (boot module 0, pid 1) and the VFS server (module 1). Entry
         // from the ELF header.
-        X64.Sti();
+        M12.Arch.Common.X64.Sti();
         // Stage 3 (docs/EN/SmpPlan.md): every AP started in turn - Online or Failed.
         SMP.StartAps();
         // ... and at least two of them running (an AP that did not start)
@@ -134,9 +129,10 @@ public static class Kernel
         int pid = Process.BootUserland();
         if (pid < 0)
         {
-            Terminal.WriteLine("Kernel: no processes left");
-            while (true) { X64.Hlt(); }
+            PanicScreen.Stop("Kernel: init or the VFS server could not be started");
         }
+        // from here on nobody holds the big kernel lock for seconds
+        Lockup.Initialize();
 
         // BootUserland's own CreateFromElf/Create already calls
         // Scheduler.Enqueue(pid) internally, so the ready queue already has

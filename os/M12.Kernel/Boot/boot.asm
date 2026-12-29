@@ -1,14 +1,13 @@
 ; ============================================================
 ; M12 OS - boot.asm
 ; The kernel's entry point (_start, the ELF entry), entered in 64-bit long
-; mode by the Magnos EFI loader (\EFI\BOOT\BOOTX64.EFI, os/M12.EfiLoader)
-; after ExitBootServices. UEFI only since 2026-12-10 (1.2.0): no BIOS boot,
+; mode by the Magnos EFI loader (\EFI\BOOT\BOOTX64.EFI, os/M12.Boot)
+; after ExitBootServices. UEFI only (1.2.0): no BIOS boot,
 ; no GRUB, no 32-bit entry - the loader leaves the firmware's long mode as it
 ; is and jumps here with
 ;   eax = 0x36D76289 (the Multiboot2 magic: the boot information's format),
 ;   rbx = the boot information (Multiboot2 tags, below 2 GiB - the kernel
-;         keeps its address in a 32-bit signed int; 4 GiB until the
-;         2026-12-10 review),
+;         keeps its address in a 32-bit signed int),
 ;   interrupts off, the firmware's page tables (identity), GDT and IDT.
 ; Here: the kernel's own GDT, a null IDT (an exception before Kernel.Init
 ; loads the real one resets the machine instead of running firmware code

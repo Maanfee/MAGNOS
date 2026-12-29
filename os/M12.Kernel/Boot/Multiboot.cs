@@ -1,3 +1,5 @@
+using M12.Compiler.Core;
+
 namespace M12.Kernel;
 
 public static class Multiboot
@@ -12,14 +14,13 @@ public static class Multiboot
     public const int TagAcpiOld = 14;          // a copy of the RSDP (ACPI 1.0)
     public const int TagAcpiNew = 15;          // a copy of the RSDP (ACPI 2.0+: XSDT)
     // Tags read at most: GRUB EFI added the EFI ones (system table, its memory
-    // map, image handle, ...) to the modules (16) and the rest - 64 was close
-    // (2026-12-06); the Magnos EFI loader gives fewer (GRUB is gone since
-    // 2026-12-10).
+    // map, image handle, ...) to the modules (16) and the rest - 64 would be close;
+    // the Magnos EFI loader gives fewer.
     private const int MaxTags = 256;
 
-    // The boot framebuffer (tag 8; 2026-12-06, 1.2.0): what the loader left the
-    // screen in - a graphics mode (RGB): the UEFI GOP's (no VGA text mode since
-    // 2026-12-09, no BIOS since 2026-12-10). The console is drawn there
+    // The boot framebuffer (tag 8): what the loader left the
+    // screen in - a graphics mode (RGB): the UEFI GOP's (no VGA text mode,
+    // no BIOS). The console is drawn there
     // (Core/TextPage.cs, Drivers/Framebuffer.cs). FbType -1 (no tag), 2 (EGA text) or 0
     // (indexed): no screen - nothing drawn, the console on COM1.
     public static int FbType;
@@ -31,16 +32,16 @@ public static class Multiboot
     public static int FbRedPos, FbRedSize, FbGreenPos, FbGreenSize, FbBluePos, FbBlueSize;
 
     // The RSDP copy the loader put in the info (tag 15, else 14), 0 none: the
-    // only RSDP ACPI.FindRsdp takes (the BIOS areas are not scanned since
-    // 2026-12-10; only read while ACPI.Initialize runs, right after Initialize -
+    // only RSDP ACPI.FindRsdp takes (the BIOS areas are not scanned;
+    // only read while ACPI.Initialize runs, right after Initialize -
     // the info is intact then).
     public static int RsdpCopy;
-    // The EFI system table the loader passed (tag 12; 2026-12-09), 0 none:
+    // The EFI system table the loader passed (tag 12), 0 none:
     // X64/EfiRuntime.cs calls its runtime GetTime once at boot.
     public static long EfiSystemTable;
     // Who loaded the kernel (tag 2, the boot loader's name): 2 the Magnos EFI
-    // loader ("Magnos ..."; 2026-12-09), 0 no tag / another (1 was GRUB - it
-    // cannot start the kernel since 2026-12-10: no Multiboot2 header, no
+    // loader ("Magnos ..."), 0 no tag / another (1 was GRUB - it
+    // cannot start the kernel: no Multiboot2 header, no
     // 32-bit entry).
     public static int LoaderKind;
     // init + the system servers and drivers (module index = service id,
@@ -60,8 +61,8 @@ public static class Multiboot
     /// <summary>The hardware clock's offset from UTC in minutes when the
     /// firmware does not give one (EFI TimeZone 2047, and the CMOS clock):
     /// the command line's `rtcoffset=<minutes>` (-1440 - 1440, MAGNOS.CFG);
-    /// not given: 0 - the hardware clock keeps UTC (2026-12-10 review: before,
-    /// an unspecified zone was UTC with no way to say otherwise).
+    /// not given: 0 - the hardware clock keeps UTC (else
+    /// an unspecified zone would be UTC with no way to say otherwise).
     /// RtcOffsetGiven 1 when the line had a valid one.</summary>
     public static int RtcOffset;
     public static int RtcOffsetGiven;
@@ -121,9 +122,7 @@ public static class Multiboot
     // would be handed out as free RAM)
     private static void Refuse(string why)
     {
-        Terminal.WriteLine(why);
-        X64.Cli();
-        while (true) { X64.Hlt(); }
+        PanicScreen.Stop(why);
     }
 
     // room for n more regions in r (count used), the old ones kept
@@ -269,10 +268,8 @@ public static class Multiboot
         return 0;
     }
 
-    public static int GetInfoPtr()
-    {
-        return 0;
-    }
+    [Native(TargetArchitecture.X64, "m12_Multiboot_GetInfoPtr")]
+    public static extern int GetInfoPtr();
 
     public static void Initialize()
     {
@@ -320,12 +317,11 @@ public static class Multiboot
                 int modEnd = Memory.ReadU32(p + 12);
                 // module addresses are kept as ints (here, ModuleSum, CreateFromElf):
                 // 2 GiB or above would turn negative. The loader allocates them
-                // below 2 GiB (loader.c BOOT_LIMIT, 2026-12-10 review); one that
+                // below 2 GiB (os/M12.Boot Loader.BootLimit); one that
                 // is not stops the boot - dropping it would shift every later
                 // module's service id. The end is exclusive: one ending exactly at
                 // 2 GiB (0x80000000) is refused too - the loader keeps every end
-                // at most 0x7FFFF000 (BOOT_LIMIT one page short, ModuleFits;
-                // second 2026-12-10 review).
+                // at most 0x7FFFF000 (BOOT_LIMIT one page short, ModuleFits).
                 if (modStart < 0 || modEnd < 0)
                     Refuse("FATAL: a boot module at or ending past 2 GiB (the kernel keeps its addresses as 32-bit signed ints)");
                 if (modEnd > modStart && (modEnd - modStart) >= 64)
@@ -400,7 +396,7 @@ public static class Multiboot
     /// page (AP_TRAMP_BASE). A UEFI loader puts modules wherever the firmware
     /// has free memory - under OVMF GRUB EFI put one at 0x2000 - 0x37B00,
     /// across 0x8000, and SMP.StartAps would have written the trampoline into
-    /// it (2026-12-06, 1.2.0; the Magnos EFI loader allocates from the top,
+    /// it (the Magnos EFI loader allocates from the top,
     /// checked here all the same). The old
     /// copy stays reserved (low memory). The modules moved, or -1 when one
     /// could not be (no memory: refused - the kernel would corrupt it).
@@ -429,9 +425,13 @@ public static class Multiboot
     }
 
     /// <summary>The modules whose bytes differ now from when the boot info
-    /// was read (SVC_BOOTINFO: e.g. the AP trampoline written into one).</summary>
+    /// was read (SVC_BOOTINFO: e.g. the AP trampoline written into one). Read
+    /// through the kernel's own page tables: the call runs in the caller's, and
+    /// a module may lie inside its user windows (a real computer's
+    /// firmware put one at 764 MB - `test bootinfo` stopped the kernel).</summary>
     public static int ModulesChanged()
     {
+        long was = Process.EnterKernelTables();
         int n = 0;
         int i = 0;
         while (i < modCount && modSum != null)
@@ -440,6 +440,7 @@ public static class Multiboot
                 n = n + 1;
             i = i + 1;
         }
+        Process.LeaveKernelTables(was);
         return n;
     }
 

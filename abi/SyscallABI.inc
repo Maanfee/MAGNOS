@@ -266,13 +266,14 @@
 %define DEV_CFG_WRITE 2
 ; DEV_ADD {bdf}: the kernel probes the function, sizes its BARs (decoding off
 ; meanwhile, everything restored) and lists it -> device index (manager).
+; No limit: every function that answers can be listed, once.
 %define DEV_ADD 3
 ; DEV_ASSIGN {dev, pid}: pid's process owns dev - by the manager, by the
 ; current owner (hand-over), or a CAP_SYS_ADMIN caller claiming a free
 ; device for itself (diagnostics, `test pci`).
 %define DEV_ASSIGN 4
 ; DEV_INFO {dev, what, i} (anyone): 0 bdf, 1 vendor | device << 16, 2 owner
-; pid (-1), 3 -1 (it was the IRQ line: no line is used since 2026-12-02), 4/5 BAR i base low/high, 6/7 BAR i size low/high,
+; pid (-1), 3 -1 (it was the IRQ line: no line is used), 4/5 BAR i base low/high, 6/7 BAR i size low/high,
 ; 8 BAR i kind (0 none, 1 mem32, 2 mem64, 3 io, 4 upper half), 9 devices
 ; listed, 10 class code (class << 16 | subclass << 8 | prog-if), 11 manager
 ; pid, 12 the caller's DMA regions, 13 its driver is up (a message bound), 14 the network stack's
@@ -285,23 +286,26 @@
 ; (CAP_SYS_ADMIN).
 %define DEV_INFO 5
 ; DEV_MAP_BAR {dev, bar} (owner): memory BAR i mapped uncached into the
-; caller -> its address.
+; caller -> its address (in the high window: the whole rax,
+; M12.User Dev.Addr).
 %define DEV_MAP_BAR 6
 ; DEV_COMMAND {dev, bits} (owner): the command register's I/O (1), memory (2),
 ; bus master (4) bits = bits -> the new register; INTx disable (0x400) is always
-; set (its line is never used: messages only, 2026-12-02). Bus mastering: EIO
+; set (its line is never used: messages only). Bus mastering: EIO
 ; while messages of the device that nobody bound cannot be confirmed off.
 %define DEV_COMMAND 7
-; DEV_IRQ_BIND / DEV_IRQ_ACK: retired 2026-12-02 - a device's line (INTx) is
+; DEV_IRQ_BIND / DEV_IRQ_ACK: retired - a device's line (INTx) is
 ; never used, devices interrupt by message (DEV_MSI_BIND) or are polled. ENOSYS;
 ; the numbers stay reserved.
 %define DEV_IRQ_BIND 8
 %define DEV_IRQ_ACK 9
 ; DEV_DMA_ALLOC {bytes, align, limit MB (0 = 4096)} (a device owner):
-; physically contiguous, zeroed, pinned, mapped cacheable -> the address;
-; block[6]/[7] = the physical (bus) address low / high.
+; physically contiguous, zeroed, pinned, mapped cacheable -> the address (the
+; high window, whole, as DEV_MAP_BAR's); block[6]/[7] = the physical (bus)
+; address low / high.
 %define DEV_DMA_ALLOC 10
-; DEV_DMA_FREE {addr} (its owner; the device must no longer use it).
+; DEV_DMA_FREE {addr low, addr high} (its owner; the device must no longer use
+; it). Both halves: the buffer is in the high window.
 %define DEV_DMA_FREE 11
 ; DEV_RELEASE {dev} (owner or manager): quiesced (command bits off, its
 ; messages off, register mappings revoked) and free again.
@@ -317,6 +321,13 @@
 ; will be (try again), EIO: the device did not take it - the message is off
 ; again (its line stays off).
 %define DEV_MSI_BIND 14
+; the class codes (DEV_INFO 10) of the controllers whose drivers are boot modules:
+; what the kernel lets each take before there is a PCI manager
+; (PCI.IsDiskFunction), what each looks for, and their rows in the driver table
+; (SystemDrivers): SATA with AHCI 1.0, NVM Express, USB with xHCI
+%define PCI_CLASS_AHCI 0x010601
+%define PCI_CLASS_NVME 0x010802
+%define PCI_CLASS_XHCI 0x0C0330
 ; SYS_SOCKCALL: a socket operation (docs/EN/Sockets.md), served by the VFS
 ; server's socket backend (FS/VFS/SocketManager.cs). The LAL
 ; issues it for socket/bind/connect/listen/accept4/sendto/recvfrom/sendmsg/
@@ -388,9 +399,9 @@
 %define NIO_DGRAM_HDR 12
 ; SYS_MMAP_FIXED(addr, length, prot): private anonymous zero pages at exactly
 ; [addr, addr+length) - EEXIST if anything is mapped there (MAP_FIXED_NOREPLACE);
-; the C# runtime grows its GC heap with it (USER_GC_HEAP_BASE, MemoryLayout.inc)
+; never in the GC range (ENOMEM: SYS_GC_MAP is the runtime's way there)
 %define SYS_MMAP_FIXED 131
-; SYS_PORT_IO 132 is retired (2026-11-22): it was the IDE (ATA) driver's port I/O,
+; SYS_PORT_IO 132 is retired: it was the IDE (ATA) driver's port I/O,
 ; removed with DRV/ATA.ELF - the disk is AHCI (MMIO). The number stays
 ; reserved (ENOSYS).
 %define SYS_PORT_IO 132
@@ -411,12 +422,39 @@
 ; shm (sent to itself) and the one a client sent before its HELLO are taken
 ; this way - SYS_RECV_SHM took whichever came first.
 %define SYS_RECV_SHM_FROM 135
+; Threads of a C# program (docs/Threads.md, ThreadABI.inc, NativeThread.cs).
+; SYS_THREAD_CREATE(entry, stackTop, tcb): a new thread of the caller's program
+; at entry, rsp = stackTop, FS base = tcb, its id in the dword tcb + TCB_TID (and
+; returned). It shares the address space, the fds and the signal actions. EAGAIN:
+; no slot; EINVAL / EFAULT: the stack or the TCB; EOPNOTSUPP: the program has a
+; native signal handler (one signal stack per address space).
+%define SYS_THREAD_CREATE 136
+; SYS_THREAD_EXIT(): the calling thread ends (the program's last one: the program,
+; status 0); TCB_TID becomes 0 and its futex is woken. Never returns.
+%define SYS_THREAD_EXIT 137
+; SYS_FUTEX_WAIT(addr, value, ms): blocks while the dword at addr is value, until
+; SYS_FUTEX_WAKE on it (0), ms milliseconds (-1: ETIMEDOUT; ms < 0 = no limit) or
+; a signal (EINTR); EAGAIN at once when it is not value
+%define SYS_FUTEX_WAIT 138
+; SYS_FUTEX_WAKE(addr, n): wakes up to n threads of the program waiting on addr, the
+; first come first; returns how many
+%define SYS_FUTEX_WAKE 139
+; SYS_THREAD_CTL(op, a, b): TC_* (ThreadABI.inc)
+%define SYS_THREAD_CTL 140
+; SYS_GC_MAP(addr, length): the C# runtime's only way into its GC range (the
+; bitmap [USER_GC_BITMAP_BASE, USER_GC_HEAP_BASE), the heap [USER_GC_HEAP_BASE,
+; + USER_GC_HEAP_MAX), MemoryLayout.inc): [addr, addr+length) inside one of the
+; two, page-aligned, no gap after what is mapped there already; maps the part
+; not yet mapped (read/write zero pages), so asking again or for less is no
+; error. addr / -1 (EINVAL/ENOMEM). SYS_MMAP_FIXED is ENOMEM there, SYS_MUNMAP
+; and SYS_PROTECT EPERM.
+%define SYS_GC_MAP 141
 ; one past the highest number above (the kernel's dispatch table size)
-%define SYS_COUNT 136
+%define SYS_COUNT 142
 
 ; ---- ABI personalities (docs/EN/AbiTarget.md) ----
-; LAL = the Linux Abstraction Layer (the "LP64 personality" until 2026-12-01;
-; LP64 is its data model, below).
+; LAL = the Linux Abstraction Layer (LP64
+; is its data model, below).
 ; NATIVE: this file's SYS_* numbers through `int 0x80`, 32-bit pointers
 ; and arguments - frozen, used by everything M12AOT builds. LAL: the
 ; x86-64 SysV psABI target for GCC/glibc - the `syscall` instruction, Linux
@@ -424,6 +462,16 @@
 ; 64-bit pointers / long / size_t / off_t, -errno in rax.
 %define M12_ABI_NATIVE_V1 1
 %define M12_ABI_LAL 2
+; NATIVE_WIDE (step 2 of the 64-bit plan): the same SYS_* numbers
+; through `int 0x81`, eax = the number, rcx rdx rbx = the three arguments in 64
+; bits. Each must be the sign extension of its low 32 bits - what the native
+; calls take today - or the call fails with EFAULT and does nothing: an address
+; above 2 GB is refused, never cut to its low half (through int 0x80 the upper
+; halves are not even seen). The result as for int 0x80.
+%define M12_ABI_NATIVE_WIDE 3
+%define NATIVE_WIDE_VECTOR 0x81
+; the number the int 0x81 entry gives a call it refuses (Syscall.Dispatch: EFAULT)
+%define SYS_WIDE_REFUSED 0x7FFF
 ; LP64 data model sizes (bytes)
 %define LP64_SIZEOF_LONG 8
 %define LP64_SIZEOF_POINTER 8
@@ -528,6 +576,10 @@
 %define MAP_PRIVATE 0
 %define MAP_ANONYMOUS 1
 %define MAP_SHARED 2
+; MAP_32BIT (Linux's value): the low mmap window, below 512 MB - an address
+; that fits an int. Without it SYS_MMAP picks the high window at 128 GB
+; (64-bit plan step 4.5); code that keeps addresses in ints asks for this.
+%define MAP_32BIT 0x40
 
 ; ---- capabilities (SYS_CAP_GRANT, Syscall meta) ----
 %define CAP_KILL 1
@@ -609,7 +661,7 @@
 ; machine stops not taken out): for measuring short intervals (`test diskperf`),
 ; never a time limit.
 %define SVC_RUNTIME 9
-; 10: was SVC_CLAIM (2026-12-04 .. 12-06: DRV/XHCI.ELF, Init's child, claimed
+; 10: was SVC_CLAIM (DRV/XHCI.ELF, Init's child, claimed
 ; SVC_USB); every service is a boot module now - EPERM / EINVAL. Not reused.
 ; SVC_RESTART(SVC_USB) is also open to Init (not a server): only while no
 ; instance of it lives (Init reaped it), never a kill - the keyboard needs the
@@ -618,20 +670,20 @@
 ; SVC_BOOTVOL(half): the FAT volume serial the loader started from - its kernel command
 ; line `root=XXXX-XXXX` (MAGNOS.CFG: $bootvol) - half 0 the low 16 bits,
 ; 1 the high 16; -1/ENOENT: the loader named none. SRV/BLOCK.ELF takes only the USB
-; disk volume with that serial as the root volume (2026-12-06 review: the first
+; disk volume with that serial as the root volume (the first
 ; USB disk with FAT32 was taken - a second stick could be the root).
 %define SVC_BOOTVOL 11
-; SVC_BOOTINFO(what) (2026-12-06, 1.2.0; anyone, read-only - `test bootinfo`):
+; SVC_BOOTINFO(what) (anyone, read-only - `test bootinfo`):
 ; 0 the boot modules kept; 1 those moved off a page the kernel uses (the AP
 ; trampoline's - a UEFI loader may put one there: Multiboot.MoveModulesOff); 2 those
 ; whose bytes differ now from when the boot info was read (a checksum each);
 ; 3 where the RSDP came from (1 the loader's copy, tag 14/15; 0 none; 2 was
-; the BIOS areas, before 2026-12-10); 4: 1 if the frame table lies whole in RAM the memory map calls
+; the BIOS areas); 4: 1 if the frame table lies whole in RAM the memory map calls
 ; available and on no module (Memory.FrameMetaPlace).
 ; 12 the page attribute table (X64/Pat.cs): 1 every CPU's read back with entry
 ; 4 write-combining, 0 one's not, -1 no PAT; 13 framebuffer mappings made
 ; write-combining (VMA.MapDevice).
-; The boot time (2026-12-09, `test walltime`): 5 its source (X64/RTC.cs: 1 EFI
+; The boot time (`test walltime`): 5 its source (X64/RTC.cs: 1 EFI
 ; GetTime, 2 the CMOS clock, 0 none); 6 the EFI read's status
 ; (X64/EfiRuntime.cs: 0 read, 1 no EFI system table from the loader, 2 a check
 ; of the tables failed, 3 GetTime failed, 4 its time not valid); 7 the EFI
@@ -653,21 +705,20 @@
 %define BOOTINFO_EFI_DAYLIGHT 11
 %define BOOTINFO_PAT 12
 %define BOOTINFO_FB_WC 13
-; 14 the boot loader (Multiboot2 tag 2): 2 the Magnos EFI loader, 0 unknown (1 was GRUB, before 2026-12-10).
+; 14 the boot loader (Multiboot2 tag 2): 2 the Magnos EFI loader, 0 unknown (1 was GRUB).
 %define BOOTINFO_LOADER 14
 ; 15 the hardware clock's offset from UTC in minutes for an EFI time without a zone
 ; (TimeZone 2047) and the CMOS clock: the command line's rtcoffset= (MAGNOS.CFG;
-; 0 when not given - the hardware clock keeps UTC); 16: 1 if the line gave one
-; (2026-12-10 review).
+; 0 when not given - the hardware clock keeps UTC); 16: 1 if the line gave one.
 %define BOOTINFO_RTC_OFFSET 15
 %define BOOTINFO_RTC_OFFSET_GIVEN 16
-; 17 the boot framebuffer's pages (2026-12-10 reviews; Platform.CoreLib.FbCache.Summary,
+; 17 the boot framebuffer's pages (M12.CoreLib.FbCache.Summary,
 ; PciConfig.FbCache): 0 no framebuffer, 1 no RAM, in the uncached PCI hole, 2 no RAM, its
 ; identity pages made uncached at boot, 3 every page RAM - WB everywhere, 4 no RAM, past
 ; the identity map, 5 RAM and device pages - each its own type (RAM WB, the device's WC).
 %define BOOTINFO_FB_CACHE 17
 ; 18 / 19 the boot volume the command line names (root=, MAGNOS.CFG $bootvol): its FAT
-; serial, low / high 16 bits; -1 none (second 2026-12-10 review: `test usbhub` checks the
+; serial, low / high 16 bits; -1 none (`test usbhub` checks the
 ; root volume against it - SVC_BOOTVOL is the system servers' only; a serial is no secret).
 %define BOOTINFO_BOOTVOL_LO 18
 %define BOOTINFO_BOOTVOL_HI 19
@@ -675,14 +726,19 @@
 ; WB in every mapping); 21 the identity map's 2 MB pages split into 4 KB entries for
 ; it (RAM pages WB, the device's UC); 22 the split's self-test at boot
 ; (Paging.SplitIdentitySelfTest: 0 ok, a step, 0xFF not applicable - no mixed 2 MB page in the map).
-; Third 2026-12-10 review: each framebuffer page its own type.
+; Each framebuffer page has its own type.
 %define BOOTINFO_FB_RAM_PAGES 20
 %define BOOTINFO_FB_SPLITS 21
 %define BOOTINFO_FB_SPLIT_TEST 22
 ; 23 the split's self-test on a made-up map, on every machine (Paging.SplitSyntheticSelfTest:
 ; a 2 MB page at 2 GiB, RAM for 1 MB and one page; 0 ok, else the step) - with 22 0xFF the
-; split is tested by this one alone. Fourth 2026-12-10 review.
+; split is tested by this one alone.
 %define BOOTINFO_FB_SPLIT_SYNTH 23
+; 24 the kernel's own screen for its last message (Core/PanicScreen.cs): 0 it
+; cannot draw (no graphics framebuffer), 1 the framebuffer is in its identity map,
+; 2 past it, mapped at boot; 25 that mapping's self-test (0 ok, else the step).
+%define BOOTINFO_PANIC_SCREEN 24
+%define BOOTINFO_PANIC_MAP 25
 %define SVC_KIND_BLOCKDRV 1
 ; ids = boot module index (MAGNOS.CFG order: USER.ELF, then these)
 %define SVC_VFS 1
@@ -690,7 +746,7 @@
 ; over the AHCI controller's driver (SVC_AHCI)
 %define SVC_DISK 2
 ; the root volume's block layer (SRV/BLOCK.ELF) and FAT32 server (SRV/FAT32.ELF):
-; since 2026-12-06 on the USB disk only (SVC_USB_DISK) - Magnos boots from it;
+; on the USB disk only (SVC_USB_DISK) - Magnos boots from it;
 ; the AHCI and NVMe disks are secondary volumes (SVC_SATA_*, SVC_NVME_*)
 %define SVC_BLOCK 3
 %define SVC_FAT32 4
@@ -708,15 +764,15 @@
 ; same server code as SVC_DISK (Servers/DiskServer.cs)
 %define SVC_USB_DISK 9
 ; the USB host controller's driver (DRV/XHCI.ELF, Drivers/xHCI.cs) as the USB
-; disk's driver and the USB keyboard's host controller: a boot module (since
-; 2026-12-06; before, Init's child claiming the id); serves SVC_USB_DISK only
+; disk's driver and the USB keyboard's host controller: a boot
+; module; serves SVC_USB_DISK only
 %define SVC_USB 10
-; the secondary volumes (2026-12-06): a block layer + FAT32 server pair each, the
+; the secondary volumes: a block layer + FAT32 server pair each, the
 ; same code as SVC_BLOCK / SVC_FAT32 - the AHCI disks' first FAT32 volume
 ; (SRV/SATABLK.ELF over SVC_DISK, SRV/SATAFAT.ELF; VFS mounts it at /SATA) and
 ; the NVMe disk's (SRV/NVMEBLK.ELF over SVC_NVME_DISK, SRV/NVMEFAT.ELF; /NVME).
-; (11 / 12 were the USB disk's volume, /USB, on 2026-12-05 - the USB disk holds
-; the root volume since.)
+; (The USB disk holds
+; the root volume.)
 %define SVC_SATA_BLOCK 11
 %define SVC_SATA_FAT 12
 %define SVC_NVME_BLOCK 13
@@ -796,10 +852,10 @@
 %define CONINFO_HEIGHT 5
 %define CONINFO_RENDERED 6
 %define CONINFO_COUNT 8
-; The boot framebuffer (2026-12-06, 1.2.0; Multiboot2 tag 8): CON_FB(field) -
+; The boot framebuffer (Multiboot2 tag 8): CON_FB(field) -
 ; its FB_* fields, anyone; CON_FB_PEEK(byte offset) - the dword of the
 ; framebuffer there (a graphics one only; read-only, as CON_PEEK: `test fb`).
-; FB_TYPE: -1 no tag, 0 indexed colour, 1 RGB (the UEFI GOP), 2 EGA text (not drawn: no text mode since 2026-12-09).
+; FB_TYPE: -1 no tag, 0 indexed colour, 1 RGB (the UEFI GOP), 2 EGA text (not drawn: no text mode).
 ; A graphics framebuffer: SYS_MAP_DEVICE(addr lo, length, addr hi) maps it.
 %define CON_FB 7
 %define CON_FB_PEEK 8
@@ -820,30 +876,30 @@
 %define FB_TYPE_INDEXED 0
 %define FB_TYPE_RGB 1
 %define FB_TYPE_EGA_TEXT 2
-; The text page's header (2026-12-10: the grid follows the screen, so the
+; The text page's header (the grid follows the screen, so the
 ; cells may fill CON_TEXT_PAGES - 1 pages; the header is the last page): the
 ; cursor at CON_TEXT_CURSOR, the drawing figures at CON_GFX_STATS_AT. Plain
 ; numbers (31 * 4096, + 8): the C# side reads them without evaluating.
 %define CON_TEXT_CURSOR 126976
 %define CON_TEXT_CURSOR_MAGIC 0x53525543
-; CON_GFX_STATS(what) (2026-12-09; anyone, read-only - `test fb`): what the
+; CON_GFX_STATS(what) (anyone, read-only - `test fb`): what the
 ; screen driver published after the cursor (CON_GFX_STATS_AT, the magic first):
 ; 0 the magic, 1 its flushes that drew at least 1000 cells, 2 their cells, 3
 ; their ms (SYS_UPTIME). A graphics framebuffer only (else EINVAL).
 %define CON_GFX_STATS 9
 %define CON_GFX_STATS_AT 126984
 %define CON_GFX_STATS_MAGIC 0x53584647
-; CON_TEXT_PAGE() (2026-12-10, 1.2.0; CAP_SYS_RAWIO - the screen driver,
+; CON_TEXT_PAGE() (CAP_SYS_RAWIO - the screen driver,
 ; DRV/FB.ELF): maps the console's text page (Core/TextPage.cs - CON_TEXT_PAGES
 ; pages: the cells, a char and an attribute byte each, row by row, from offset
 ; 0; the cursor at CON_TEXT_CURSOR: CON_TEXT_CURSOR_MAGIC, then row * columns
 ; + column; the drawing figures at CON_GFX_STATS_AT) into the caller (a
 ; PROT_DEVICE row) and returns its user address. Before it
 ; SYS_MAP_DEVICE(0xB8000) - the old VGA text memory's address - named the
-; page; since 2026-12-10 that address is refused (EINVAL) like any non-device
+; page; that address is refused (EINVAL) like any non-device
 ; memory.
 %define CON_TEXT_PAGE 10
-; The grid (2026-12-10, 1.2.0; 80x25 before, whatever the screen): one cell a
+; The grid (80x25 before, whatever the screen): one cell a
 ; glyph of the 8x16 console font, as many as the framebuffer holds - columns =
 ; width / 8 (even: two cells a dword), rows = height / 16 (1280x800: 160x50);
 ; if that is more than CON_TEXT_MAX_CELLS the font is scaled 2x, 3x, ... until
@@ -927,8 +983,8 @@
 %define FT_OUTSIDE_RAM 7
 
 ; ---- SYS_INVARIANTS ops ----
-; PI_CHECK: CheckWaitInvariants + Scheduler.Verify violations now (0 = all
-; hold). PI_FORKS / PI_FORK_BUGS: forks checked by VerifyForkClone /
+; PI_CHECK: CheckWaitInvariants + Scheduler.Verify violations now + address
+; spaces found in use when their dead process was reaped (0 = all hold). PI_FORKS / PI_FORK_BUGS: forks checked by VerifyForkClone /
 ; differences found. PI_DOUBLE_WAKES / PI_RET_BUGS: wakes of a process
 ; that was not blocked / wakes whose result was not set exactly once.
 ; PI_MSG_SENT / PI_MSG_DELIVERED: IPC messages accepted / received.
@@ -974,7 +1030,7 @@
 ; entry (low dword), 6 I/O APICs, 7 MADT ISA overrides, 8 KLock slots taken
 ; again by their holder (Core/KLock.cs - a would-be SMP deadlock; must be 0),
 ; 9 the local APIC is up in x2APIC mode (1), 10 - 12 -1 (retired with the
-; lines' owners, 2026-12-02), 13 / 14 / 15
+; lines' owners), 13 / 14 / 15
 ; message-signaled interrupts (MSI.cs): vectors in use, strays, interrupts taken,
 ; 16 vectors retired (freed, an old message not yet ruled out), 17 lost.
 %define PI_IRQ 16
@@ -1020,7 +1076,20 @@
 ; length, 44 the CPU running slot cpu (-1), 45 the slot cpu runs (-1), 46 other
 ; CPUs failing a reschedule IPI, 47 the largest clock skew to an idle CPU (ms),
 ; 48 AP ticks handled without the kernel lock, 49 other CPUs behind a fresh
-; shared-table shootdown.
+; shared-table shootdown. 160 (CAP_SYS_ADMIN) the kernel stops on purpose
+; (Core/SMP/Lockup.cs Test): 1 a kernel page fault, 2 its own stop, n >= 1000 the
+; big kernel lock held n ms - drawn by the kernel itself (PanicScreen); 3 nothing
+; stops: 1 if the watcher's "hold ended" rule passes its self-test; 5: 0 if the
+; box is one CPU's at a time (PanicScreen.ClaimTest). 161
+; (CAP_SYS_ADMIN) the next mprotect does not get its scratch array `cpu` (1..3).
+; 162 process slot cpu's mappings: low mmap window << 16 | high window (its own
+; memory - not the signal pages, not device memory); -1 no live process there.
+; 167 slot cpu's page tables loaded here for a moment: 1 if they count as in
+; use then (Process.AddressSpaceUser), -1 no waiting process there. 168 fork's
+; check of the child's memory on two made-up address spaces: 0, or the step
+; that counted wrong. 169 the ms the caller's reaped children (and theirs)
+; waited in the ready queues.
+; 165 the CPU promises a TSC of constant rate (1; CPUID 80000007h EDX bit 8).
 %define PI_SMP 19
 ; PI_SPIN(what, arg): atomics, spinlocks, preemption (Core/SMP/SpinLock.cs Info)
 ; - 0 self-test (0 passed, else the failed check), 1 arg locked read-pause-write
@@ -1064,7 +1133,7 @@
 %define VOP_SETSTDIO 10
 ; VOP_MODULE and VQ_MODCOUNT/VQ_MODSIZE are retired (were the install path)
 %define VOP_MODULE 11
-; VOP_INB / OUTB / INSW / OUTSW are retired (2026-11-22): the IDE driver's port
+; VOP_INB / OUTB / INSW / OUTSW are retired: the IDE driver's port
 ; access, removed with DRV/ATA.ELF (EPERM: no service may use them)
 %define VOP_INB 12
 %define VOP_OUTB 13
@@ -1108,6 +1177,10 @@
 %define VOP_PCMAP 25
 ; VR_X1 of the SYS_PREAD the kernel sends to fill a private file mapping
 %define PREAD_MAPFILL 1
+; VR_X1 of a SYS_LSEEK from the LAL (lseek): the offset is VR_OTHER,
+; all 64 bits, and the position comes back whole - the reply's value its low
+; 32 bits, the aux word its high 31 with bit 31 set (an error: aux 0)
+%define LSEEK_WIDE 2
 ; request record kinds (VOP_RECV): a forwarded syscall, a fork / spawn
 ; notice (child held until acknowledged), a death (fds closed; pid not
 ; reused until acknowledged), a cancel (signal for an in-service client),
@@ -1129,26 +1202,29 @@
 ; VK_WRITEBACK: dirty MAP_SHARED file pages wait (no client: VR_PID 0) - pull
 ; them with VOP_WBNEXT, write each by its file identity, VOP_WBDONE
 %define VK_WRITEBACK 9
-; record layout (VOP_RECV): int fields, then two path strings
+; record layout (VOP_RECV): int fields - the three arguments 8 bytes each
+; (64-bit plan step 4.4: a client's buffer may be above 4 GB), VR_OTHER and
+; VR_X1..X3 8 bytes each too (step 4.9: a LAL socket call's pointers, select's
+; write set) - then two path strings
 %define VR_KIND 0
 %define VR_PID 4
 %define VR_SEQ 8
 %define VR_NUM 12
 %define VR_A1 16
-%define VR_A2 20
-%define VR_A3 24
-%define VR_PATHS 28
-%define VR_UID 32
-%define VR_EUID 36
-%define VR_CAPS 40
-%define VR_OTHER 44
+%define VR_A2 24
+%define VR_A3 32
+%define VR_PATHS 40
+%define VR_UID 44
+%define VR_EUID 48
+%define VR_CAPS 52
+%define VR_OTHER 56
 ; SYS_SOCKCALL's arguments 4..6 (0 for every other request)
-%define VR_X1 48
-%define VR_X2 52
-%define VR_X3 56
-%define VR_PATH0 64
-%define VR_PATH1 4160
-%define VR_SIZE 8256
+%define VR_X1 64
+%define VR_X2 72
+%define VR_X3 80
+%define VR_PATH0 88
+%define VR_PATH1 4184
+%define VR_SIZE 8280
 ; VOP_QUERY 'what' (block a)
 %define VQ_SIGTERM 0
 %define VQ_DEADLOCK 1

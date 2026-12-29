@@ -1,3 +1,6 @@
+using X64 = M12.Arch.Common.X64;
+using M12.Compiler.Core;
+
 namespace M12.Kernel;
 
 public static partial class Process
@@ -103,31 +106,36 @@ public static partial class Process
         ProcessIretq(pid);
     }
 
-    private static void ProcessSetRsp0(long rsp0) { }
-    private static void ProcessIretq(int pid) { }
-    private static void SetContextEntry(int pid, int rip, int rsp) { }
-    private static void ProcessSetReturnValue(int pid, int value) { }
-    private static void CopyContext(int srcPid, int destPid) { }
-    private static long ContextAddr(int pid)
-    {
-        return 0;
-    }
+    [Native(TargetArchitecture.X64, "m12_Process_ProcessSetRsp0")]
+    private static extern void ProcessSetRsp0(long rsp0);
+    [Native(TargetArchitecture.X64, "m12_Process_ProcessIretq")]
+    private static extern void ProcessIretq(int pid);
+    [Native(TargetArchitecture.X64, "m12_Process_SetContextEntry")]
+    private static extern void SetContextEntry(int pid, int rip, int rsp);
+    [Native(TargetArchitecture.X64, "m12_Process_ProcessSetReturnValue")]
+    private static extern void ProcessSetReturnValue(int pid, long value);
+    [Native(TargetArchitecture.X64, "m12_Process_CopyContext")]
+    private static extern void CopyContext(int srcPid, int destPid);
+    [Native(TargetArchitecture.X64, "m12_Process_ContextAddr")]
+    private static extern long ContextAddr(int pid);
 
-    private static void SetContextForSignal(int pid, int rip, int rsp, int sigArg) { }
+    [Native(TargetArchitecture.X64, "m12_Process_SetContextForSignal")]
+    private static extern void SetContextForSignal(int pid, long rip, long rsp, int sigArg);
 
     // FPU/SSE state (process.asm proc_fpu - see its comment)
-    public static void FpuBoot() { }
-    private static void FpuSync(int pid) { }
-    private static void FpuForget(int pid) { }      // this CPU's owner only: FpuForgetEverywhere
+    [Native(TargetArchitecture.X64, "m12_Process_FpuBoot")]
+    public static extern void FpuBoot();
+    [Native(TargetArchitecture.X64, "m12_Process_FpuSync")]
+    private static extern void FpuSync(int pid);
+    [Native(TargetArchitecture.X64, "m12_Process_FpuForget")]
+    private static extern void FpuForget(int pid);      // this CPU's owner only: FpuForgetEverywhere
     /// <summary>This CPU goes idle: its owner's registers saved, no owner.</summary>
-    public static void FpuFlush() { }
-    private static void FpuDropThis() { }
-    private static long FpuArea(int pid)
-    {
-        return 0;
-    }
-    private static int FpuMxcsrMask()
-    {
-        return 0;
-    }
+    [Native(TargetArchitecture.X64, "m12_Process_FpuFlush")]
+    public static extern void FpuFlush();
+    [Native(TargetArchitecture.X64, "m12_Process_FpuDropThis")]
+    private static extern void FpuDropThis();
+    [Native(TargetArchitecture.X64, "m12_Process_FpuArea")]
+    private static extern long FpuArea(int pid);
+    [Native(TargetArchitecture.X64, "m12_Process_FpuMxcsrMask")]
+    private static extern int FpuMxcsrMask();
 }

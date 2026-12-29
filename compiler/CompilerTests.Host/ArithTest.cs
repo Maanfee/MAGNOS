@@ -7,7 +7,7 @@ namespace M12.CompilerTests;
 // int sees 0, 1, -1, MAX, MIN, -1, -1, 0; ulong sees 2^64-1 for -1; ...).
 // Operators: + - * / % << >> & | ^ ~, negation, and all six comparisons -
 // the full cross product of the 8 values. / and % skip a zero divisor and
-// MIN / -1 (both raise #DE on x86 and throw on the CLR; in M12 they kill
+// MIN / -1 (both raise #DE on x64 and throw on the CLR; in M12 they kill
 // the process with SIGFPE - checked separately by `test arith`).
 // Shift counts: 0 1 31 32 33 63 64 65 -1 (C# masks them: & 31 for 32-bit,
 // & 63 for 64-bit operands - so long << 64 is << 0, << 65 is << 1).

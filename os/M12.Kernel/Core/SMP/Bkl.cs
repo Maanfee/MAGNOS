@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 /// <summary>
@@ -63,7 +64,7 @@ public static class Bkl
         if (Atomic.Load(claim) != 0)
             return;
         long per = Clock.TscPerMs() * StarveMs;
-        if (per > 0 && X64.ReadTsc() - w0 > per && Atomic.CompareExchange(claim, me1, 0) == 0)
+        if (per > 0 && M12.Arch.Common.X64.ReadTsc() - w0 > per && Atomic.CompareExchange(claim, me1, 0) == 0)
             claims = claims + 1;
     }
 
@@ -80,7 +81,7 @@ public static class Bkl
     public static void DropClaimHere()
     {
         if (ready != 0)
-            DropClaim(X64.GsRead32(M12.Abi.PerCpu.PCPU_INDEX) + 1);
+            DropClaim(M12.Arch.Common.X64.GsRead32(M12.Abi.PerCpu.PCPU_INDEX) + 1);
     }
 
     public static int Claims()
@@ -96,12 +97,12 @@ public static class Bkl
     // the holder, releasing: how long it held the lock
     private static void NoteHold()
     {
-        long h = X64.ReadTsc() - holdStart;
+        long h = M12.Arch.Common.X64.ReadTsc() - holdStart;
         if (h > maxHold)
         {
             maxHold = h;
-            maxHoldCpu = X64.GsRead32(M12.Abi.PerCpu.PCPU_INDEX);
-            maxHoldPid = X64.GsRead32(M12.Abi.PerCpu.PCPU_CURRENT);
+            maxHoldCpu = M12.Arch.Common.X64.GsRead32(M12.Abi.PerCpu.PCPU_INDEX);
+            maxHoldPid = M12.Arch.Common.X64.GsRead32(M12.Abi.PerCpu.PCPU_CURRENT);
         }
         if (holdSum != null && holdKind >= 0 && holdKind < HoldKinds)
         {
@@ -143,7 +144,7 @@ public static class Bkl
     /// device interrupt, 6 a reschedule IPI (a kick).</summary>
     public static void HoldForEntry(int kind)
     {
-        if (X64.GsRead32(M12.Abi.PerCpu.PCPU_BKL_DEPTH) == 1)
+        if (M12.Arch.Common.X64.GsRead32(M12.Abi.PerCpu.PCPU_BKL_DEPTH) == 1)
             holdKind = kind;
     }
 
@@ -177,7 +178,7 @@ public static class Bkl
             enterWaitRuns = 0;
             idleWaitSum = 0;
             idleWaitRuns = 0;
-            holdSince = X64.ReadTsc();
+            holdSince = M12.Arch.Common.X64.ReadTsc();
             return 0;
         }
         if (holdSum == null)
@@ -193,7 +194,7 @@ public static class Bkl
         if (what == 136)
             return (int)(holdTotal / perUs);
         if (what == 137)
-            return (int)((X64.ReadTsc() - holdSince) / perUs);
+            return (int)((M12.Arch.Common.X64.ReadTsc() - holdSince) / perUs);
         int kind = RankedKind(rank);
         if (what == 132 || kind < 0)
             return kind;
@@ -297,6 +298,7 @@ public static class Bkl
                     }
                 }
                 MaybeClaim(me1, w0);
+                Lockup.Look(me1 - 1);
                 X64.Pause();
             }
             X64.GsWrite32(M12.Abi.PerCpu.PCPU_BKL_WAIT, 0);
@@ -357,8 +359,28 @@ public static class Bkl
             return;
         }
         X64.GsWrite32(M12.Abi.PerCpu.PCPU_BKL_DEPTH, 0);
+        CheckCr3();
         NoteHold();
         Atomic.Store(word, 0);
+    }
+
+    private static int cr3Wrong;        // releases with other page tables loaded than PCPU_CR3 says (PI_CHECK: must stay 0)
+
+    public static int Cr3Wrong()
+    {
+        return cr3Wrong;
+    }
+
+    // What a CPU says it has loaded (PCPU_CR3) decides who gets a shootdown
+    // (TLBShootdown.IsTarget) and whether page tables are freed (Process.Reap).
+    // Kernel code loads another process's for a moment without saying so
+    // (ProcessFs.EnterClient, ThreadUserExitAs, exec, EnterKernelTables ...) -
+    // under this lock, and what is loaded is what is said again when the lock
+    // goes: checked here, so no other CPU ever acts on the moment between.
+    private static void CheckCr3()
+    {
+        if (X64.ReadCR3() != X64.GsRead64(M12.Abi.PerCpu.PCPU_CR3))
+            cr3Wrong = cr3Wrong + 1;
     }
 
     /// <summary>Leaving the kernel for good from here (ProcessIretq, the
@@ -371,6 +393,7 @@ public static class Bkl
         if (X64.GsRead32(M12.Abi.PerCpu.PCPU_BKL_DEPTH) > 0)
         {
             X64.GsWrite32(M12.Abi.PerCpu.PCPU_BKL_DEPTH, 0);
+            CheckCr3();
             NoteHold();
             Atomic.Store(word, 0);
         }
@@ -419,6 +442,23 @@ public static class Bkl
     public static int Waits()
     {
         return waits;
+    }
+
+    /// <summary>The holder's CPU + 1, 0 none; since when (TSC) and what for
+    /// (HoldFor) - read by a CPU that does not hold it (Lockup, PanicScreen).</summary>
+    public static int Holder()
+    {
+        return word == 0 ? 0 : Atomic.Load(word);
+    }
+
+    public static long HoldSince()
+    {
+        return holdStart;
+    }
+
+    public static int HoldKind()
+    {
+        return holdKind;
     }
 
     // StopRemote's request for the process this CPU runs (it is being

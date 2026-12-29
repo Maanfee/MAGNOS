@@ -2,7 +2,7 @@ namespace M12.Kernel;
 
 public static class ELF
 {
-    public const int Mag0 = 0x7F, Mag1 = 0x45, Mag2 = 0x4C, Mag3 = 0x46, Class64 = 2, Data2LSB = 1, TypeExec = 2, TypeDyn = 3, MachineX86_64 = 62, PtLoad = 1, PtInterp = 3;
+    public const int Mag0 = 0x7F, Mag1 = 0x45, Mag2 = 0x4C, Mag3 = 0x46, Class64 = 2, Data2LSB = 1, TypeExec = 2, TypeDyn = 3, MachineX64 = 62, PtLoad = 1, PtInterp = 3;
     private static int lastEntry, lastImageStart, lastImageEnd;
     // ET_DYN (PIE, static-pie, ld.so): every vaddr + lastBias; lastInterp*:
     // the PT_INTERP path (offset, bytes incl. the NUL) in the file, 0 = none
@@ -51,7 +51,7 @@ public static class ELF
         if (type != TypeExec && type != TypeDyn)
             return -1;
         lastType = type;
-        if ((ElfImage.U32(filePtr + 18) & 0xFFFF) != MachineX86_64)
+        if ((ElfImage.U32(filePtr + 18) & 0xFFFF) != MachineX64)
             return -1;
         return 0;
     }

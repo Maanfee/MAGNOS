@@ -112,6 +112,8 @@ public static unsafe class NumericTest
     private static byte ToByte(double d) { return (byte)d; }
     private static sbyte ToSByte(double d) { return (sbyte)d; }
     private static short ToShortF(float f) { return (short)f; }
+    private static ushort ToUShortD(double d) { return (ushort)d; }
+    private static short ToShortD(double d) { return (short)d; }
     private static int CheckedInt(double d) { return checked((int)d); }
     private static int CheckedTry(double d)
     {
@@ -137,8 +139,13 @@ public static unsafe class NumericTest
         Check(1457, long.MaxValue, ToLong(1e19));
         Check(1458, unchecked((long)10000000000000000000UL), unchecked((long)ToULong(1e19)));
         Check(1459, unchecked((long)ulong.MaxValue), unchecked((long)ToULong(1e30)));
-        Check(1461, 44, ToByte(300.7));                      // .NET: saturate to int, then truncate
-        Check(1462, 56, ToSByte(-200.0));
+        Check(1461, 255, ToByte(300.7));                     // .NET 11: saturated to the small type
+        Check(1462, -128, ToSByte(-200.0));
+        Check(1464, 0, ToByte(-1.5));
+        Check(1465, 65535, ToUShortD(70000.2));
+        Check(1466, -32768, ToShortD(-40000.0));
+        Check(1467, 127, ToSByte(200.5));
+        Check(1468, 0, ToByte(double.NaN));
         Check(1463, 12345, ToShortF(12345.9f));
         Check(1464, 2, CheckedInt(2.5));
         Check(1465, -77, CheckedTry(1e10));

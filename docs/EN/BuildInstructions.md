@@ -3,8 +3,12 @@
 A deterministic full build (compiler, kernel, userland; NASM + ld in WSL) can be checked from PowerShell:
 
 ```bash
-powershell -ExecutionPolicy Bypass -File build\Check-Deterministic.ps1 -Runs 1
+powershell -ExecutionPolicy Bypass -File build\Check-Deterministic.ps1
 ```
+
+It builds everything twice from clean sources and compares the hashes of every output file (about 3 minutes). `-Runs 1` builds once without hashing (about 80 seconds; what `build/vmtest.sh` uses), `-Hash` writes the manifest of that one build too, and `-NoO0` leaves out the `-O0` copy of the user code (`test opt` is then skipped).
+
+The solution builds without compiler warnings. `M12.Kernel`, `M12.User`, `CompilerTests.Host` and `TableGen` use `<Nullable>annotations</Nullable>`: the `?` annotations stay, but the compiler reports no nullable warnings. Their code fills static tables and fields in `Init()` methods, not in constructors (CS8618 alone was 488 warnings), and `= null!` on every such field would add initialisation code to the kernel and change the generated assembly. The other projects keep `<Nullable>enable</Nullable>`. The few deliberate `x != x` NaN tests (CS1718) and never-assigned test fields (CS0649) carry a `#pragma warning disable` with the reason, at the line.
 
 # Installing and Setting Up Magnos on Windows
 
@@ -49,12 +53,12 @@ Step-by-step setup: Windows + WSL + QEMU with KVM.
      gcc libc6-dev \
    ```
 
-   **UEFI only (since 2026-12-10, 1.2.0):** Magnos boots on UEFI firmware only - no BIOS boot, no GRUB. The disk is GPT with one EFI System Partition (FAT32); its boot loader `EFI/BOOT/BOOTX64.EFI` is Magnos's own (`os/M12.EfiLoader`), which reads `BOOT/MAGNOS.CFG` (the kernel and the boot modules) and enters the kernel in 64-bit mode. `build.sh` builds it with the host's `gcc` and GNU `ld` (its `i386pep` emulation - part of binutils on Ubuntu x86-64, nothing more to install); without them the build stops with an error. `build/run.sh` and the test harness (`build/vmtest.sh`) boot QEMU with OVMF (package `ovmf`, `/usr/share/OVMF/OVMF_CODE_4M.fd`). On a real computer: boot the USB disk in UEFI mode with Secure Boot off (the loader is not signed). The GRUB packages (`grub-pc-bin`, `grub-common`, `grub-efi-amd64-bin`) are no longer needed.
+   **UEFI only (since 2026-12-10, 1.2.0):** Magnos boots on UEFI firmware only - no BIOS boot, no GRUB. The disk is GPT with one EFI System Partition (FAT32); its boot loader `EFI/BOOT/BOOTX64.EFI` is Magnos's own, written in C# (`os/M12.Boot`, since 2026-12-14; it was C, `os/M12.EfiLoader/loader.c`), which reads `BOOT/MAGNOS.CFG` (the kernel and the boot modules) and enters the kernel in 64-bit mode. M12AOT compiles `M12.Boot.dll` with `--target magnos-efi` into `bin/asm/boot` (the Bootstrapper's **Compile to ASM** does it after the kernel and the user programs), and `build.sh` assembles it with NASM and links it to a PE32+ EFI application with GNU `ld` (its `i386pep` emulation - part of binutils on Ubuntu x86-64, nothing more to install); without it the build stops with an error. `build/run.sh` and the test harness (`build/vmtest.sh`) boot QEMU with OVMF (package `ovmf`, `/usr/share/OVMF/OVMF_CODE_4M.fd`). On a real computer: write the image to a USB disk with the Bootstrapper's **Image to USB** button (`bin\magnos-usb.img`, the `disk.img` that **Build and Run** copies there after each build; everything on the USB disk is erased), then boot it in UEFI mode with Secure Boot off (the loader is not signed). The GRUB packages (`grub-pc-bin`, `grub-common`, `grub-efi-amd64-bin`) are no longer needed.
 
    **KVM is required.** Magnos's only timer is the local APIC's TSC-deadline timer, and QEMU offers it only with KVM (its software emulator, TCG, refuses `tsc-deadline`). `build/run.sh` starts QEMU with:
 
    ```bash
-   qemu-system-x86_64 -accel kvm -cpu qemu64,+x2apic,+tsc-deadline,-svm ...
+   qemu-system-x86_64 -accel kvm -cpu qemu64,+x2apic,+tsc-deadline,+invtsc,-svm ...
    ```
 
    Give the WSL user access to `/dev/kvm` once (in WSL):

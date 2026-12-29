@@ -40,7 +40,7 @@ public static partial class VMA
     // (EnsureRows -> GrowRows, a re-layout: rows stay packed and sorted per
     // process), up to VMA_LIMIT (Linux's default max_map_count is 65530; M12's row space is one stride for
     // every slot, so the limit is what the kernel heap affords).
-    public const int VMA_LIMIT = 1024;          // the row space is slots x rows: 1024 x 1024 x 12 bytes = 12 MB of the kernel heap
+    public const int VMA_LIMIT = 1024;          // the row space is slots x rows: 1024 x 1024 x 20 bytes = 20 MB of the 64 MB kernel heap
     public const int ROWS_AT_BOOT = 64;
     public static int RowsPerProc = ROWS_AT_BOOT;
     private static int rowGrowths;      // GrowRows runs (diagnostic)
@@ -53,6 +53,7 @@ public static partial class VMA
     public const int MAP_PRIVATE = M12.Abi.SyscallABI.MAP_PRIVATE;
     public const int MAP_ANONYMOUS = M12.Abi.SyscallABI.MAP_ANONYMOUS;
     public const int MAP_SHARED = M12.Abi.SyscallABI.MAP_SHARED;
+    public const int MAP_32BIT = M12.Abi.SyscallABI.MAP_32BIT;
 
     // Flat parallel arrays, Process.SlotCap * RowsPerProc (they grow
     // with the slots - Grow),
@@ -60,8 +61,8 @@ public static partial class VMA
     // VFS.ProcessFd/FdSlotIndex. VmaStart[idx] == -1 means the slot is
     // free; no separate "used" array needed (same sentinel idiom
     // ProcessFd already uses).
-    private static int[] VmaStart;
-    private static int[] VmaEnd;
+    private static long[] VmaStart;
+    private static long[] VmaEnd;
     private static int[] VmaProt; // Process.PROT_* bits this VMA was created with
 
     // (COW): the one canonical zero-filled frame every fresh anonymous
@@ -108,10 +109,7 @@ public static partial class VMA
         {
             // Never continue half-initialized: with 0 here Mmap would map
             // physical address 0 as every process's zero page.
-            X64.Cli();
-            Terminal.DebugMode = true;
-            Terminal.WriteLine("FATAL: VMA: no frame for the shared zero page - halting");
-            while (true) { X64.Hlt(); }
+            PanicScreen.Stop("FATAL: VMA: no frame for the shared zero page");
         }
         Memory.ZeroPage(ZeroFramePhys);
         InitVerify();
@@ -121,21 +119,29 @@ public static partial class VMA
 
     /// <summary>The slots grew to cap (Process.GrowSlots; at boot: from none):
     /// the rows follow, the new slots' rows free.</summary>
-    public static void Grow(int cap)
+    /// <summary>The slots grew to cap: each its run of RowsPerProc rows, the
+    /// new ones empty. 1 = grown; 0 = no memory, nothing changed.</summary>
+    public static int Grow(int cap)
     {
         int old = 0;
         if (VmaStart != null)
             old = VmaStart.Length;
         int total = cap * RowsPerProc;
-        VmaStart = Process.GrowInts(VmaStart, total);
-        VmaEnd = Process.GrowInts(VmaEnd, total);
-        VmaProt = Process.GrowInts(VmaProt, total);
+        long[] ns = Process.GrowLongs(VmaStart, total);
+        long[] ne = Process.GrowLongs(VmaEnd, total);
+        int[] np = Process.GrowInts(VmaProt, total);
+        if (ns == null || ne == null || np == null)
+            return 0;                        // no memory: the rows as they were
         int i = old;
         while (i < total)
         {
-            VmaStart[i] = -1;
+            ns[i] = -1;
             i = i + 1;
         }
+        VmaStart = ns;
+        VmaEnd = ne;
+        VmaProt = np;
+        return 1;
     }
 
     /// <summary>Before an operation that may add up to `extra` rows to pid (a
@@ -145,7 +151,7 @@ public static partial class VMA
     /// operation answers ENOMEM, as it did at the old fixed 64).</summary>
     private static int EnsureRows(int pid, int extra)
     {
-        int need = RowCount(pid) + extra;
+        long need = RowCount(pid) + extra;
         if (need <= RowsPerProc)
             return 1;
         int rows = RowsPerProc;
@@ -158,6 +164,30 @@ public static partial class VMA
         return GrowRows(rows);
     }
 
+    /// <summary>PI_SMP 162: where pid's own memory is - its rows in the low
+    /// mmap window &lt;&lt; 16 | those in the high one. The signal pages and device
+    /// memory (registers, DMA) are low by design and not counted. -1: pid is
+    /// no live process (a thread's rows are its process's).</summary>
+    public static int WindowRows(int pid)
+    {
+        int st = Process.GetState(pid);
+        if (st == Process.STATE_EMPTY || st == Process.STATE_DEAD || Process.MemOf(pid) != pid)
+            return -1;
+        int low = 0;
+        int high = 0;
+        int at = VmaSlotIndex(pid, 0);
+        int i = 0;
+        while (i < RowsPerProc && VmaStart[at + i] >= 0)
+        {
+            if (VmaStart[at + i] >= AddressSpace.HighBase)
+                high = high + 1;
+            else if (VmaStart[at + i] != SignalTrampolineBase && (VmaProt[at + i] & PROT_DEVICE) == 0)
+                low = low + 1;
+            i = i + 1;
+        }
+        return low << 16 | high;
+    }
+
     // every slot's row space becomes `rows` long: each process's rows are
     // copied to the same place in its new, longer run (still packed, sorted)
     private static int GrowRows(int rows)
@@ -165,11 +195,14 @@ public static partial class VMA
         int old = RowsPerProc;
         int slots = VmaStart.Length / old;
         int total = slots * rows;
-        int[] s = new int[total];
-        int[] e = new int[total];
+        long[] s = new long[total];
+        long[] e = new long[total];
         int[] p = new int[total];
-        if (s == null || e == null || p == null)
-            return 0;
+        long[] ts = new long[rows];          // the self-test's scratch rows (VmaVerify.cs) follow
+        long[] te = new long[rows];
+        int[] tp = new int[rows];
+        if (s == null || e == null || p == null || ts == null || te == null || tp == null)
+            return 0;                        // no memory: everything as it was
         int k = 0;
         while (k < slots)
         {
@@ -193,10 +226,10 @@ public static partial class VMA
         VmaEnd = e;
         VmaProt = p;
         RowsPerProc = rows;
-        prS = null;                      // the scratch rows (VmaProtect.cs, VmaVerify.cs) follow
-        stS = new int[rows];
-        stE = new int[rows];
-        stP = new int[rows];
+        prS = null;                      // mprotect's scratch rows: made anew at its next call
+        stS = ts;
+        stE = te;
+        stP = tp;
         rowGrowths = rowGrowths + 1;
         return 1;
     }
@@ -222,8 +255,8 @@ public static partial class VMA
         int i = 1;
         while (i < RowsPerProc)
         {
-            int s = VmaStart[baseSlot + i];
-            int e = VmaEnd[baseSlot + i];
+            long s = VmaStart[baseSlot + i];
+            long e = VmaEnd[baseSlot + i];
             int p = VmaProt[baseSlot + i];
             int j = i - 1;
             // Move row i down past every row that should come after it:
@@ -408,30 +441,95 @@ public static partial class VMA
     /// growing the window further. Returns -1 if nothing big enough
     /// exists before MmapWindowEnd.
     /// </summary>
-    private static int FirstFitStart(int baseSlot, int size)
+    private static long FirstFitStart(int baseSlot, long size)
     {
         // The signal window [SignalTrampolineBase, SignalWindowEnd) at the
         // start of the mmap window is reserved for every process, whether or
         // not its signal row exists: ReserveSignalPages may have failed under
         // memory pressure, and mmap must still never hand out the addresses
         // signal delivery writes its frames to and returns through.
-        int candidate = SignalWindowEnd;
+        return FirstFitIn(baseSlot, size, SignalWindowEnd, AddressSpace.MmapWindowEnd);
+    }
+
+    /// <summary>The C# runtime's GC range in the high window: its bitmap and
+    /// its heap up to the most it grows to (abi/MemoryLayout.inc
+    /// USER_GC_BITMAP_BASE .. USER_GC_HEAP_BASE + USER_GC_HEAP_MAX). The runtime
+    /// maps it piece by piece with SYS_GC_MAP (GcMap) when the program first
+    /// allocates and as the heap grows, so nothing else may take an address
+    /// there: the plain mmap passes over it (FirstFitIn), MAP_FIXED - native
+    /// and the LAL's - is refused there (MmapFixedIn); munmap
+    /// (Munmap), mprotect (Process.ProtectRange) and madvise DONTNEED / FREE
+    /// (MadviseDontNeed) are EPERM there, native and LAL alike. (16
+    /// mmaps of 2 GB before the first `new` reached the bitmap, the runtime's
+    /// own mapping then got EEXIST and the heap never started; and the
+    /// runtime's door, SYS_MMAP_FIXED, was every program's.)</summary>
+    public const long GcReserveStart = M12.Abi.MemoryLayout.USER_GC_BITMAP_BASE;
+    public const long GcReserveEnd = M12.Abi.MemoryLayout.USER_GC_HEAP_BASE + M12.Abi.MemoryLayout.USER_GC_HEAP_MAX;
+
+    /// <summary>The sbrk heap's range in the high window, up to the most it
+    /// grows to (USER_HEAP_BASE + USER_HEAP_MAX_SIZE):
+    /// Process.Sbrk alone maps there, so the plain mmap passes over it and
+    /// MAP_FIXED there is ENOMEM, as for the GC range.</summary>
+    public const long HeapReserveStart = M12.Abi.MemoryLayout.USER_HEAP_BASE;
+    // the sbrk heap, then the SHM attach window right after it:
+    // one range no VMA row takes
+    public const long HeapReserveEnd = M12.Abi.MemoryLayout.SHM_BASE + M12.Abi.MemoryLayout.SHM_MAX_ATTACH * M12.Abi.MemoryLayout.SHM_SLOT_SIZE;
+
+    /// <summary>1 iff [s, e) has an address of the sbrk heap's range.</summary>
+    public static int InHeapReserve(long s, long e)
+    {
+        return s < HeapReserveEnd && e > HeapReserveStart ? 1 : 0;
+    }
+
+    /// <summary>1 iff [s, e) has an address of the GC range.</summary>
+    public static int InGcReserve(long s, long e)
+    {
+        return s < GcReserveEnd && e > GcReserveStart ? 1 : 0;
+    }
+
+    /// <summary>FirstFitStart over [lo, hi): the low window past the signal
+    /// pages, or the high window (64-bit plan step 4.5: the plain mmap). The
+    /// GC range counts as taken (GcReserveStart).</summary>
+    private static long FirstFitIn(int baseSlot, long size, long lo, long hi)
+    {
+        return FirstFitRows(VmaStart, VmaEnd, baseSlot, RowsPerProc, size, lo, hi);
+    }
+
+    /// <summary>The reserved ranges the search passes over besides the rows:
+    /// the GC range and the sbrk heap + SHM window (both in the high window).</summary>
+    public const int FIT_RESERVES = 2;
+
+    /// <summary>FirstFitIn over rows st/en[baseSlot .. baseSlot + rows) (the
+    /// process's rows; FitTest's made-up ones). Every pass that collides moves
+    /// the candidate past the end of one obstacle at least - a row or a
+    /// reserved range - and never comes back to it: at most rows +
+    /// FIT_RESERVES collisions, then the pass that fits. The bound was
+    /// RowsPerProc passes: rows - 1 live rows (EnsureRows
+    /// keeps one free) and both ranges, each passed alone, need rows + 2 -
+    /// one more than it gave, and the search said "no room" (FitTest 3).</summary>
+    private static long FirstFitRows(long[] st, long[] en, int baseSlot, int rows, long size, long lo, long hi)
+    {
+        long candidate = lo;
         int tries = 0;
-        while (tries <= RowsPerProc)
+        while (tries <= rows + FIT_RESERVES)
         {
-            int candidateEnd = candidate + size;
-            if (candidateEnd < candidate || candidateEnd > AddressSpace.MmapWindowEnd)
+            long candidateEnd = candidate + size;
+            if (candidateEnd < candidate || candidateEnd > hi)
                 return -1; // overflow, or ran past the window - no fit
 
-            int collidedEnd = -1;
+            long collidedEnd = -1;
+            if (InGcReserve(candidate, candidateEnd) != 0)
+                collidedEnd = GcReserveEnd;
+            if (InHeapReserve(candidate, candidateEnd) != 0 && HeapReserveEnd > collidedEnd)
+                collidedEnd = HeapReserveEnd;
             int i = 0;
-            while (i < RowsPerProc)
+            while (i < rows)
             {
                 int idx = baseSlot + i;
-                if (VmaStart[idx] >= 0 && candidate < VmaEnd[idx] && candidateEnd > VmaStart[idx])
+                if (st[idx] >= 0 && candidate < en[idx] && candidateEnd > st[idx])
                 {
-                    if (VmaEnd[idx] > collidedEnd)
-                        collidedEnd = VmaEnd[idx];
+                    if (en[idx] > collidedEnd)
+                        collidedEnd = en[idx];
                 }
                 i = i + 1;
             }
@@ -455,18 +553,19 @@ public static partial class VMA
     /// errno on failure.
     /// </summary>
     /// <summary>LAL mmap: shared 0 private, 1 anonymous MAP_SHARED, 2 a
-    /// MAP_SHARED file row (see MapRow).</summary>
-    public static int MmapEx(int length, int prot, int shared)
+    /// MAP_SHARED file row (see MapRow); low != 0 = Linux MAP_32BIT (the low
+    /// window), else the high window (64-bit plan step 4.10).</summary>
+    public static long MmapEx(long length, int prot, int shared, int low)
     {
         mmapShared = shared;
-        int r = Mmap(length, prot, 0);
+        long r = Mmap(length, prot, low != 0 ? MAP_32BIT : 0);
         mmapShared = 0;
         return r;
     }
 
     private static int mmapShared;
 
-    public static int Mmap(int length, int prot, int flags)
+    public static long Mmap(long length, int prot, int flags)
     {
         int pid = Process.MemOf(Process.GetCurrentId());   // a thread: its group's rows
         if (pid < 0 || pid >= Process.SlotCap)
@@ -488,14 +587,23 @@ public static partial class VMA
         if ((prot & Process.PROT_WRITE) != 0 && (prot & Process.PROT_EXEC) != 0)
             return Capability.Fail(Capability.EINVAL);
 
-        int rounded = (length + Memory.FrameSize - 1) & -Memory.FrameSize;
+        long rounded = (length + Memory.FrameSize - 1) & -(long)Memory.FrameSize;
         if (rounded < length) // overflow rounding up
             return Capability.Fail(Capability.EINVAL);
 
-        EnsureRows(pid, 1);                  // before any row index is taken
+        // before any row index is taken; at VMA_LIMIT (or no memory for the
+        // longer table) there is no room for the row
+        if (EnsureRows(pid, 1) == 0)
+            return Capability.Fail(Capability.ENOMEM);
         int baseSlot = VmaSlotIndex(pid, 0);
 
-        int start = FirstFitStart(baseSlot, rounded);
+        // the high window unless the caller asks for an address that fits an
+        // int (MAP_32BIT: the low window, as before step 4.5)
+        long start;
+        if ((flags & MAP_32BIT) != 0)
+            start = FirstFitStart(baseSlot, rounded);
+        else
+            start = FirstFitIn(baseSlot, rounded, AddressSpace.HighBase, AddressSpace.HighEnd);
         if (start < 0)
             return Capability.Fail(Capability.ENOMEM);
         return MapRow(pid, cr3, baseSlot, start, rounded, prot, shared);
@@ -507,13 +615,154 @@ public static partial class VMA
     /// (MAP_FIXED_NOREPLACE) EEXIST if anything is. Only inside the mmap
     /// window past the signal pages: elsewhere ENOMEM (M12's fixed windows).
     /// </summary>
-    public static int MmapFixed(int addr, int length, int prot, int noReplace)
+    public static long MmapFixed(long addr, long length, int prot, int noReplace)
     {
-        return MmapFixedEx(addr, length, prot, noReplace, 0);
+        return MmapFixedIn(addr, length, prot, noReplace, 0, 0);
     }
 
-    /// <summary>MmapFixed; shared = 1: an anonymous MAP_SHARED row.</summary>
-    public static int MmapFixedEx(int addr, int length, int prot, int noReplace, int shared)
+    /// <summary>SYS_GC_MAP: [addr, addr+length) inside the GC bitmap or the
+    /// GC heap (one of them), page-aligned. What is mapped in that area is a
+    /// run from its start (only this call maps there, and nothing unmaps or
+    /// splits it: GcReserveStart); the part of the range past that run is
+    /// mapped read/write (zero pages), so a range already mapped - the runtime
+    /// asking again, or the program having asked first - is no error. A range
+    /// that would leave a gap: EINVAL; so is a length that carries addr past
+    /// 2^63 (the end came out negative, "below the heap",
+    /// and the call answered addr with nothing mapped). addr, or -1 with errno.</summary>
+    public static long GcMap(long addr, long length)
+    {
+        int pid = Process.MemOf(Process.GetCurrentId());
+        if (pid < 0 || pid >= Process.SlotCap || Process.GetCr3(pid) == 0)
+            return Capability.Fail(Capability.EINVAL);
+        if (length <= 0 || (addr & (Memory.FrameSize - 1)) != 0 || (length & (Memory.FrameSize - 1)) != 0)
+            return Capability.Fail(Capability.EINVAL);
+        if (addr < 0 || length > long.MaxValue - addr)
+            return Capability.Fail(Capability.EINVAL);
+        long end = addr + length;
+        long heap = M12.Abi.MemoryLayout.USER_GC_HEAP_BASE;
+        long lo;
+        if (addr >= GcReserveStart && end <= heap)
+            lo = GcReserveStart;
+        else if (addr >= heap && end <= GcReserveEnd)
+            lo = heap;
+        else
+            return Capability.Fail(Capability.EINVAL);
+        EnsureRows(pid, 1);
+        int baseSlot = VmaSlotIndex(pid, 0);
+        long have = lo;                       // the end of the run from lo
+        int pass = 0;
+        int found = 1;
+        while (found != 0 && pass <= RowsPerProc)
+        {
+            found = 0;
+            int i = 0;
+            while (i < RowsPerProc)
+            {
+                if (VmaStart[baseSlot + i] == have && VmaEnd[baseSlot + i] > have)
+                {
+                    have = VmaEnd[baseSlot + i];
+                    found = 1;
+                }
+                i = i + 1;
+            }
+            pass = pass + 1;
+        }
+        if (addr > have)
+            return Capability.Fail(Capability.EINVAL);
+        if (end <= have)
+            return addr;
+        long r = MmapFixedIn(have, end - have, Process.PROT_READ | Process.PROT_WRITE, 1, 0, 1);
+        if (r < 0)
+            return r;
+        return addr;
+    }
+
+    /// <summary>PI_SMP 163 (`test himem`): where the plain mmap's search
+    /// (FirstFitIn, nothing mapped) puts room for the calling process if the
+    /// high window began near the GC range - k 0: 2 pages from one page below
+    /// it, 1: 1 page from one page below it, 2: 1 page from inside it. 0 = the
+    /// room is below the range, 1 = in it (wrong), 2 = past it, 3 = the exact
+    /// page below it (k 1), -1 = no room. k 3: the search's worst case on
+    /// made-up rows (FitWorst): 4 = the room after the heap + SHM range
+    /// (right), -1 = "no room" (the pass bound too small), else 5.</summary>
+    public static int FitTest(int k)
+    {
+        if (k == 3)
+            return FitWorst();
+        int pid = Process.MemOf(Process.GetCurrentId());
+        if (pid < 0 || pid >= Process.SlotCap || k < 0 || k > 2)
+            return Capability.Fail(Capability.EINVAL);
+        EnsureRows(pid, 1);
+        long lo = k == 2 ? GcReserveStart + 0x10000 : GcReserveStart - Memory.FrameSize;
+        int size = k == 0 ? 2 * Memory.FrameSize : Memory.FrameSize;
+        long at = FirstFitIn(VmaSlotIndex(pid, 0), size, lo, AddressSpace.HighEnd);
+        if (at < 0)
+            return -1;
+        if (at == GcReserveStart - Memory.FrameSize && k == 1)
+            return 3;
+        if (InGcReserve(at, at + size) != 0)
+            return 1;
+        return at >= GcReserveEnd ? 2 : 0;
+    }
+
+    /// <summary>FitTest 3: RowsPerProc rows, one free (as EnsureRows leaves
+    /// them), the others laid out so the search for 2 pages passes each
+    /// obstacle alone: rows - 2 one-page rows a page apart ending a page below
+    /// the GC range, the GC range, one row from a page past it to a page below
+    /// the heap + SHM range, that range - rows + 1 collisions, then the fit at
+    /// HeapReserveEnd. Touches no process.</summary>
+    private static int FitWorst()
+    {
+        int rows = RowsPerProc;
+        if (rows < 3)
+            return 5;
+        long[] st = new long[rows];
+        long[] en = new long[rows];
+        if (st == null || en == null)
+            return Capability.Fail(Capability.ENOMEM);
+        long p = Memory.FrameSize;
+        long lo = GcReserveStart - 2 * (long)(rows - 2) * p;
+        int k = 0;
+        while (k < rows - 2)
+        {
+            st[k] = lo + 2 * (long)k * p;
+            en[k] = st[k] + p;
+            k = k + 1;
+        }
+        st[rows - 2] = GcReserveEnd + p;
+        en[rows - 2] = HeapReserveStart - p;
+        st[rows - 1] = -1;                  // the free row
+        en[rows - 1] = -1;
+        long at = FirstFitRows(st, en, 0, rows, 2 * p, lo, AddressSpace.HighEnd);
+        if (at < 0)
+            return -1;
+        return at == HeapReserveEnd ? 4 : 5;
+    }
+
+    /// <summary>1 iff [s, e) lies inside one mmap window: the low one
+    /// [MmapBase, MmapWindowEnd) or the high one [HighBase, HighEnd) (64-bit
+    /// plan step 4.3; MmapFixed, munmap and mprotect there - the plain mmap
+    /// still picks the low one).</summary>
+    public static int InMapWindow(long s, long e)
+    {
+        if (s >= AddressSpace.MmapBase && e <= AddressSpace.MmapWindowEnd && s < e)
+            return 1;
+        if (s >= AddressSpace.HighBase && e <= AddressSpace.HighEnd && s < e)
+            return 1;
+        return 0;
+    }
+
+    /// <summary>The LAL's MAP_FIXED; shared = 1: an anonymous MAP_SHARED row.
+    /// Never in the GC range (nor SYS_MMAP_FIXED: MmapFixed): ENOMEM, as
+    /// outside the windows.</summary>
+    public static long MmapFixedEx(long addr, long length, int prot, int noReplace, int shared)
+    {
+        return MmapFixedIn(addr, length, prot, noReplace, shared, 0);
+    }
+
+    /// <summary>gcDoor = 1: GcMap, the C# runtime's way into the GC range
+    /// (always without replacing: noReplace = 1).</summary>
+    private static long MmapFixedIn(long addr, long length, int prot, int noReplace, int shared, int gcDoor)
     {
         int pid = Process.MemOf(Process.GetCurrentId());
         if (pid < 0 || pid >= Process.SlotCap)
@@ -523,26 +772,74 @@ public static partial class VMA
             return Capability.Fail(Capability.EINVAL);
         if ((prot & Process.PROT_WRITE) != 0 && (prot & Process.PROT_EXEC) != 0)
             return Capability.Fail(Capability.EINVAL);
-        int rounded = (length + Memory.FrameSize - 1) & -Memory.FrameSize;
-        if (rounded < length || addr < SignalWindowEnd || addr > AddressSpace.MmapWindowEnd - rounded)
+        long rounded = (length + Memory.FrameSize - 1) & -(long)Memory.FrameSize;
+        if (rounded < length || addr < SignalWindowEnd || InMapWindow(addr, addr + rounded) == 0)
             return Capability.Fail(Capability.ENOMEM);
-        EnsureRows(pid, 3);                  // the munmap below (a split) + the new row: no re-layout after this
+        if (InHeapReserve(addr, addr + rounded) != 0)
+            return Capability.Fail(Capability.ENOMEM);     // the sbrk heap's (Process.Sbrk alone maps there)
+        if (gcDoor == 0 && InGcReserve(addr, addr + rounded) != 0)
+            return Capability.Fail(Capability.ENOMEM);
+        // All or nothing: what the new mapping needs is
+        // there before the old one goes. First the rows: those that stay, the
+        // pieces left on either side of the range, the new one. (EnsureRows'
+        // answer was not looked at: at VMA_LIMIT the munmap's split took the
+        // last row, the new mapping got ENOMEM and the old one was gone.) Not
+        // simply "3 more rows": replacing a whole mapping needs none.
         int baseSlot = VmaSlotIndex(pid, 0);
+        int live = 0;
+        int after = 1;
+        int hit = 0;
         int i = 0;
         while (i < RowsPerProc)
         {
-            int s = VmaStart[baseSlot + i];
-            if (s >= 0 && s < addr + rounded && VmaEnd[baseSlot + i] > addr)
+            long s = VmaStart[baseSlot + i];
+            long e = VmaEnd[baseSlot + i];
+            if (s >= 0)
             {
-                if (noReplace != 0)
-                    return Capability.Fail(Capability.EEXIST);
-                if (Munmap(addr, rounded) != 0)
-                    return -1;                       // errno set (a split with no free row)
-                break;
+                live = live + 1;
+                if (s < addr + rounded && e > addr)
+                {
+                    hit = 1;
+                    if (s < addr)
+                        after = after + 1;
+                    if (e > addr + rounded)
+                        after = after + 1;
+                }
+                else
+                    after = after + 1;
             }
             i = i + 1;
         }
-        return MapRow(pid, cr3, baseSlot, addr, rounded, prot, shared);
+        if (hit != 0 && noReplace != 0)
+            return Capability.Fail(Capability.EEXIST);
+        if (after > live && EnsureRows(pid, after - live) == 0)
+            return Capability.Fail(Capability.ENOMEM);
+        if (hit != 0)
+        {
+            // then the frames: page tables (one per 2 MB and per GB, one more
+            // at each end, the high window's own directory), and for shared
+            // memory a real frame per page (the others start on the zero frame)
+            long frames = rounded / 0x200000 + rounded / 0x40000000 + 5;
+            if (shared == 1)
+                frames = frames + rounded / Memory.FrameSize;
+            // (a failure scope: `test himem` 109.. lets it have n frames only,
+            // for every n around this estimate - too low a one loses the old mapping)
+            Memory.FailScope = Process.GetCurrentId();
+            if (Memory.FreeFramesFor() < frames)
+            {
+                Memory.FailScope = -1;
+                return Capability.Fail(Capability.ENOMEM);
+            }
+            if (Munmap(addr, rounded) != 0)
+            {
+                Memory.FailScope = -1;
+                return -1;                           // errno set, nothing unmapped (device memory)
+            }
+        }
+        // (EnsureRows - munmap's own too - may have laid the rows out anew)
+        long at = MapRow(pid, cr3, VmaSlotIndex(pid, 0), addr, rounded, prot, shared);
+        Memory.FailScope = -1;
+        return at;
     }
 
     // One new row [start, start+rounded) of fresh zero pages (see Mmap).
@@ -557,7 +854,7 @@ public static partial class VMA
 
     /// <summary>Rows of the current process inside [start, end) get
     /// VMA_NOWRITE_K (they were split there by the mprotect before).</summary>
-    public static void MarkNoWrite(int start, int end)
+    public static void MarkNoWrite(long start, long end)
     {
         int pid = Process.MemOf(Process.GetCurrentId());
         if (pid < 0 || pid >= Process.SlotCap)
@@ -575,9 +872,9 @@ public static partial class VMA
 
     // An anonymous MAP_SHARED row: real zeroed frames from the start (no
     // zero-frame COW - a write must land in the frame every sharer maps).
-    private static int MapRowShared(int pid, long cr3, int baseSlot, int start, int rounded, int prot)
+    private static long MapRowShared(int pid, long cr3, int baseSlot, long start, long rounded, int prot)
     {
-        int end = start + rounded;
+        long end = start + rounded;
         int slot = -1;
         int i = 0;
         while (i < RowsPerProc)
@@ -592,7 +889,7 @@ public static partial class VMA
         if (slot < 0 || Memory.FreeFrameCount() < rounded / Memory.FrameSize)
             return Capability.Fail(Capability.ENOMEM);
         int pflags = SharedPteFlags(prot);
-        int page = start;
+        long page = start;
         while (page < end)
         {
             long f = Memory.AllocFrame();
@@ -633,9 +930,9 @@ public static partial class VMA
         return f;
     }
 
-    private static int MapRow(int pid, long cr3, int baseSlot, int start, int rounded, int prot, int shared)
+    private static long MapRow(int pid, long cr3, int baseSlot, long start, long rounded, int prot, int shared)
     {
-        int end = start + rounded;
+        long end = start + rounded;
         if (shared == 1)
             return MapRowShared(pid, cr3, baseSlot, start, rounded, prot);
         // shared == 2: a MAP_SHARED file row - zero pages now, filled by the
@@ -680,11 +977,11 @@ public static partial class VMA
         // at a time (as Process.Sbrk's grow) - one Map + RetainFrame a page
         // held the BKL up to 16 ms for a big mapping. No room left in the
         // zero frame's count: page by page below, as before.
-        int want = rounded / Memory.FrameSize;
-        int page = start;
+        int want = (int)(rounded / Memory.FrameSize);   // the high window: at most 16M pages
+        long page = start;
         if (want > 1 && Memory.AddRefs(ZeroFramePhys, want) == 0)
         {
-            int stop = Paging.MapRangeTo(cr3, start, end, ZeroFramePhys, pflags);
+            long stop = Paging.MapRangeTo(cr3, start, end, ZeroFramePhys, pflags);
             int mapped = Paging.MappedByRange;
             if (mapped < want)
                 Memory.AddRefs(ZeroFramePhys, mapped - want);   // already present / not reached: not ours
@@ -734,7 +1031,7 @@ public static partial class VMA
     /// metadata update, which would desync the VMA table from what's
     /// actually mapped.
     /// </summary>
-    public static int Munmap(int addr, int length)
+    public static int Munmap(long addr, long length)
     {
         int pid = Process.MemOf(Process.GetCurrentId());   // a thread: its group's rows
         if (pid < 0 || pid >= Process.SlotCap)
@@ -747,13 +1044,17 @@ public static partial class VMA
             return Capability.Fail(Capability.EINVAL);
         if ((addr & (Memory.FrameSize - 1)) != 0)
             return Capability.Fail(Capability.EINVAL);
-
-        int rounded = (length + Memory.FrameSize - 1) & -Memory.FrameSize;
-        if (rounded < length)
+        // the GC range is the runtime's (GcReserveStart): for every caller -
+        // SYS_MUNMAP and the LAL's munmap alike (the
+        // check stood in the native dispatcher only, and any program can
+        // execute `syscall`)
+        // (the range first, by subtraction: no sum below can wrap)
+        if (addr < 0 || length > long.MaxValue - (Memory.FrameSize - 1) - addr)
             return Capability.Fail(Capability.EINVAL);
-        int reqEnd = addr + rounded;
-        if (reqEnd < addr)
-            return Capability.Fail(Capability.EINVAL);
+        long rounded = (length + Memory.FrameSize - 1) & -(long)Memory.FrameSize;
+        long reqEnd = addr + rounded;
+        if (InGcReserve(addr, reqEnd) != 0)
+            return Capability.Fail(Capability.EPERM);
 
         // Signals: refuse to touch the reserved trampoline/stack window -
         // ReserveSignalPages registers it as an ordinary-looking VMA row
@@ -764,7 +1065,7 @@ public static partial class VMA
         if (addr < SignalWindowEnd && reqEnd > SignalTrampolineBase)
             return Capability.Fail(Capability.EINVAL);
 
-        EnsureRows(pid, 1);                  // a split takes one more row
+        EnsureRows(pid, 1);                  // a split takes one more row (none to be had: pass 1 below says so, if it needs one)
         int baseSlot = VmaSlotIndex(pid, 0);
         if (TouchesDevice(baseSlot, addr, reqEnd) != 0)
             return Capability.Fail(Capability.EINVAL);   // device memory is not unmapped piecemeal
@@ -800,13 +1101,13 @@ public static partial class VMA
             int idx = baseSlot + i;
             if (VmaStart[idx] >= 0 && addr < VmaEnd[idx] && reqEnd > VmaStart[idx])
             {
-                int vStart = VmaStart[idx];
-                int vEnd = VmaEnd[idx];
+                long vStart = VmaStart[idx];
+                long vEnd = VmaEnd[idx];
 
-                int freeStart = vStart;
+                long freeStart = vStart;
                 if (addr > vStart)
                     freeStart = addr;
-                int freeEnd = vEnd;
+                long freeEnd = vEnd;
                 if (reqEnd < vEnd)
                     freeEnd = reqEnd;
 
@@ -832,8 +1133,8 @@ public static partial class VMA
                     // interior hole - split into left remainder (this
                     // slot, shrunk) + right remainder (a new slot;
                     // guaranteed available by pass 1's count).
-                    int rightStart = reqEnd;
-                    int rightEnd = vEnd;
+                    long rightStart = reqEnd;
+                    long rightEnd = vEnd;
                     int savedProt = VmaProt[idx];
                     VmaEnd[idx] = addr;
 
@@ -874,6 +1175,21 @@ public static partial class VMA
             j = j + 1;
         }
         return -1; // unreachable - caller already verified enough free slots
+    }
+
+    /// <summary>The rows of a dead process gone, their pages left as they are
+    /// (Reap, when the address space must not be freed).</summary>
+    public static void ForgetRows(int pid)
+    {
+        int at = VmaSlotIndex(pid, 0);
+        int i = 0;
+        while (i < RowsPerProc)
+        {
+            VmaStart[at + i] = -1;
+            VmaEnd[at + i] = 0;
+            VmaProt[at + i] = 0;
+            i = i + 1;
+        }
     }
 
     /// <summary>

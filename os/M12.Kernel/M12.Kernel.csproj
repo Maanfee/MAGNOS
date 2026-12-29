@@ -3,12 +3,14 @@
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>annotations</Nullable>
     <!--**********************************************-->
     <OutputPath>..\..\bin</OutputPath>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
     <!--**********************************************-->
+    <Copyright>Copyright (c) 2012-2027 Maanfee</Copyright>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
@@ -23,16 +25,25 @@
   </ItemGroup>
 
 
-  <!-- Platform.CoreLib (lib/Platform.CoreLib): M12's own corlib types -
+  <!-- M12.CoreLib (lib/M12.CoreLib): M12's own corlib types -
        List<T> (the process list), Nullable<T>, Span<T>, ReadOnlySpan<T>.
        Compiled into the kernel as SOURCE, as in M12.User: M12AOT compiles
        one assembly, and generic types are instantiated per use (an unused
        one costs nothing). -->
   <ItemGroup>
-    <Compile Include="..\..\lib\Platform.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+    <Compile Include="..\..\lib\M12.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+    <!-- M12.Runtime.Gc, the garbage collector library's C# side (lib/M12.GC);
+         its code is X64/*.asm, built by build.sh -->
+    <Compile Include="..\..\lib\M12.GC\Gc.cs" Link="Gc\Gc.cs" />
   </ItemGroup>
 
   <!-- The ABI contract (abi/*.inc) as generated C# constants: M12.Abi.* -->
   <Import Project="..\..\abi\Abi.targets" />
+
+  <!-- M12001: a foreach that narrows its element is a compile error (compiler/M12.Analyzers) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\compiler\M12.Analyzers\M12.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\M12.Arch.Common\M12.Arch.Common.csproj" />
+  </ItemGroup>
 
 </Project>

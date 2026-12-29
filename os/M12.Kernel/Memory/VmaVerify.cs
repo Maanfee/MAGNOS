@@ -49,8 +49,8 @@ public static partial class VMA
     public const int OP_COUNT = M12.Abi.SyscallABI.VMA_OP_COUNT;
 
     private static int[] checkCount;     // checks run, per OP_*
-    private static int[] stS;            // SelfTest scratch table (allocated once)
-    private static int[] stE;
+    private static long[] stS;           // SelfTest scratch table (allocated once)
+    private static long[] stE;
     private static int[] stP;
     private static int violationTotal;
     private static int reports;
@@ -59,9 +59,11 @@ public static partial class VMA
     private static void InitVerify()
     {
         checkCount = new int[OP_COUNT];
-        stS = new int[RowsPerProc];
-        stE = new int[RowsPerProc];
+        stS = new long[RowsPerProc];
+        stE = new long[RowsPerProc];
         stP = new int[RowsPerProc];
+        if (checkCount == null || stS == null || stE == null || stP == null)
+            PanicScreen.Stop("FATAL: VMA: no memory for the invariant checker's tables");
         violationTotal = 0;
         reports = 0;
     }
@@ -104,7 +106,7 @@ public static partial class VMA
     /// window on every fault: most of a page fault's 41 us under the big
     /// kernel lock (`test bkltop`); the tick's VerifyAll still covers every
     /// space.</summary>
-    public static int CheckCowFault(int pid, int page)
+    public static int CheckCowFault(int pid, long page)
     {
         if (pid < 0 || pid >= Process.SlotCap)
             return 0;
@@ -113,8 +115,10 @@ public static partial class VMA
             return Check(pid, OP_COWFAULT);
         checkCount[OP_COWFAULT] = checkCount[OP_COWFAULT] + 1;
         long cr3 = Process.GetCr3(pid);
-        if (cr3 == 0 || page < AddressSpace.MmapBase || page >= AddressSpace.MmapWindowEnd)
-            return 0;                           // (the full check looks at the mmap window only, too)
+        if (cr3 == 0 || VMA.InMapWindow(page, page + 1) == 0)
+            return 0;                           // (the full check looks at the mmap windows only, too)
+        if (InHeapReserve(page, page + 1) != 0)
+            return 0;                           // a sbrk heap page: no row's (CheckPages)
         int bad = CheckPagesIn(pid, cr3, OP_COWFAULT, page & -Memory.FrameSize, (page & -Memory.FrameSize) + Memory.FrameSize);
         violationTotal = violationTotal + bad;
         return bad;
@@ -128,7 +132,7 @@ public static partial class VMA
     /// Check (as CheckCowFault). The whole check walked every page of the
     /// mmap window after each call: most of an mprotect's 10 ms longest
     /// hold of the big kernel lock (`test bkltop`).</summary>
-    public static int CheckRange(int pid, int op, int from, int to)
+    public static int CheckRange(int pid, int op, long from, long to)
     {
         if (pid < 0 || pid >= Process.SlotCap)
             return 0;
@@ -140,12 +144,25 @@ public static partial class VMA
         checkCount[op] = checkCount[op] + 1;
         int bad = CheckRows(VmaStart, VmaEnd, VmaProt, VmaSlotIndex(pid, 0), pid, op, 1);
         long cr3 = Process.GetCr3(pid);
-        if (from < AddressSpace.MmapBase)
-            from = AddressSpace.MmapBase;
-        if (to > AddressSpace.MmapWindowEnd)
-            to = AddressSpace.MmapWindowEnd;
-        if (bad == 0 && cr3 != 0 && from < to)
-            bad = bad + CheckPagesIn(pid, cr3, op, from & -Memory.FrameSize, to);
+        long wLo = AddressSpace.MmapBase;
+        long wHi = AddressSpace.MmapWindowEnd;
+        if (from >= AddressSpace.HighBase)
+        {
+            wLo = AddressSpace.HighBase;       // a range in the high window (step 4.3)
+            wHi = AddressSpace.HighEnd;
+        }
+        if (from < wLo)
+            from = wLo;
+        if (to > wHi)
+            to = wHi;
+        // never the sbrk heap's range (its pages are no row's: CheckPages) -
+        // the parts of [from, to) on either side of it
+        long hLo = to < HeapReserveStart ? to : HeapReserveStart;
+        long hHi = from > HeapReserveEnd ? from : HeapReserveEnd;
+        if (bad == 0 && cr3 != 0 && from < hLo)
+            bad = bad + CheckPagesIn(pid, cr3, op, from & -Memory.FrameSize, hLo);
+        if (bad == 0 && cr3 != 0 && hHi < to)
+            bad = bad + CheckPagesIn(pid, cr3, op, hHi & -Memory.FrameSize, to);
         violationTotal = violationTotal + bad;
         return bad;
     }
@@ -220,7 +237,7 @@ public static partial class VMA
 
     /// <summary>Row i of pid: which 0 = start, 1 = end, 2 = prot; -1 if
     /// out of range or free.</summary>
-    public static int RowField(int pid, int i, int which)
+    public static long RowField(int pid, int i, int which)
     {
         if (pid < 0 || pid >= Process.SlotCap || i < 0 || i >= RowsPerProc)
             return -1;
@@ -234,7 +251,7 @@ public static partial class VMA
         return VmaProt[idx];
     }
 
-    private static int IsSignalRow(int start, int end)
+    private static int IsSignalRow(long start, long end)
     {
         if (start == SignalTrampolineBase && end == SignalWindowEnd)
             return 1;
@@ -244,17 +261,17 @@ public static partial class VMA
     /// <summary>Rules R1-R6 over one pid's RowsPerProc rows starting
     /// at `b`. Takes the arrays as parameters so SelfTest can feed it
     /// deliberately broken tables. report=0: count only, print nothing.</summary>
-    private static int CheckRows(int[] st, int[] en, int[] pr, int b, int pid, int op, int report)
+    private static int CheckRows(long[] st, long[] en, int[] pr, int b, int pid, int op, int report)
     {
         int bad = 0;
         int seenFree = 0;
-        int prevStart = -1;
-        int prevEnd = -1;
+        long prevStart = -1;
+        long prevEnd = -1;
         int i = 0;
         while (i < RowsPerProc)
         {
-            int s = st[b + i];
-            int e = en[b + i];
+            long s = st[b + i];
+            long e = en[b + i];
             if (s < 0)
             {
                 seenFree = 1;
@@ -271,10 +288,10 @@ public static partial class VMA
                 bad = bad + 1;                                     // R2
                 if (report != 0) Report(pid, op, "malformed row", s, e);
             }
-            if (s < AddressSpace.MmapBase || e > AddressSpace.MmapWindowEnd)
+            if (VMA.InMapWindow(s, e) == 0)
             {
                 bad = bad + 1;                                     // R3
-                if (report != 0) Report(pid, op, "row outside the mmap window", s, e);
+                if (report != 0) Report(pid, op, "row outside the mmap windows", s, e);
             }
             // R3b: the signal window is reserved - only the signal row itself,
             // exactly [SignalTrampolineBase, SignalWindowEnd), may cover it.
@@ -303,6 +320,11 @@ public static partial class VMA
                 bad = bad + 1;                                     // R6
                 if (report != 0) Report(pid, op, "row is W+X", s, p);
             }
+            if (InHeapReserve(s, e) != 0)
+            {
+                bad = bad + 1;                                     // R7
+                if (report != 0) Report(pid, op, "row in the sbrk heap's range", s, e);
+            }
             prevStart = s;
             prevEnd = e;
             i = i + 1;
@@ -315,32 +337,39 @@ public static partial class VMA
     /// once the rows passed R1-R6, so they are packed and sorted.</summary>
     private static int CheckPages(int pid, long cr3, int op)
     {
-        return CheckPagesIn(pid, cr3, op, AddressSpace.MmapBase, AddressSpace.MmapWindowEnd);
+        // the high window but the sbrk heap's range: its
+        // pages are Process.Sbrk's, no VMA row's (no row may be there:
+        // InHeapReserve) - each one was "page mapped outside every VMA"
+        return CheckPagesIn(pid, cr3, op, AddressSpace.MmapBase, AddressSpace.MmapWindowEnd)
+            + CheckPagesIn(pid, cr3, op, AddressSpace.HighBase, HeapReserveStart)
+            + CheckPagesIn(pid, cr3, op, HeapReserveEnd, AddressSpace.HighEnd);
     }
 
     // the page rules over [from, to) of the mmap window
-    private static int CheckPagesIn(int pid, long cr3, int op, int from, int to)
+    private static int CheckPagesIn(int pid, long cr3, int op, long from, long to)
     {
         int bad = 0;
         int b = VmaSlotIndex(pid, 0);
-        int n = RowCount(pid);
+        long n = RowCount(pid);
         int r = 0;
-        int lastChunk = -1;
+        long lastChunk = -1;
         long pt = 0;
-        int page = from;
+        long page = from;
         while (page < to)
         {
-            int chunk = page >> 21;
+            long chunk = page >> 21;
             if (chunk != lastChunk)
             {
                 lastChunk = chunk;
                 pt = 0;
+                int noPd = 1;
                 long pml4e = Memory.ReadU64(cr3);
                 if ((pml4e & Paging.Present) != 0)
                 {
                     long pdpte = Memory.ReadU64((pml4e & Paging.PhysMask) + ((page >> 30) & 511) * 8);
                     if ((pdpte & Paging.Present) != 0)
                     {
+                        noPd = 0;
                         long pde = Memory.ReadU64((pdpte & Paging.PhysMask) + ((page >> 21) & 511) * 8);
                         if ((pde & Paging.Present) != 0)
                         {
@@ -356,9 +385,17 @@ public static partial class VMA
                 }
                 // no page table and no row in this 2MB: nothing to check
                 // there (the window is ~256MB - most of it is empty)
-                int chunkEnd = (chunk + 1) << 21;
+                long chunkEnd = (chunk + 1) << 21;
                 while (r < n && page >= VmaEnd[b + r])
                     r = r + 1;
+                // no PD for this GB and no row in it: the whole GB (the high
+                // window is 64 GB - step 4.3)
+                long gbEnd = ((page >> 30) + 1) << 30;
+                if (noPd != 0 && (r >= n || VmaStart[b + r] >= gbEnd))
+                {
+                    page = gbEnd;
+                    continue;
+                }
                 if (pt == 0 && (r >= n || VmaStart[b + r] >= chunkEnd))
                 {
                     page = chunkEnd;
@@ -469,8 +506,8 @@ public static partial class VMA
     /// </summary>
     public static int SelfTest()
     {
-        int[] s = stS;
-        int[] e = stE;
+        long[] s = stS;
+        long[] e = stE;
         int[] p = stP;
         int wrong = 0;
         int c = 0;
@@ -508,7 +545,7 @@ public static partial class VMA
         return wrong;
     }
 
-    private static void Report(int pid, int op, string what, int a, int b)
+    private static void Report(int pid, int op, string what, long a, long b)
     {
         if (reports >= MaxReports)
             return;

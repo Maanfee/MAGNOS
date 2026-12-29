@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 public static partial class Process
@@ -44,7 +45,7 @@ public static partial class Process
     /// Load ELF from path into a brand-new process (spawn). pathPtr/argvPtr
     /// are user pointers; argv is installed into the NEW pid's arg table.
     /// </summary>
-    public static int SpawnFromPath(int pathPtr, int argvPtr)
+    public static int SpawnFromPath(int pathPtr, long argvPtr)
     {
         int argErr = StageArgv(pathPtr, argvPtr);
         if (argErr != 0)
@@ -95,7 +96,7 @@ public static partial class Process
     ///   - signal handlers -> SIG_DFL, pending mask cleared
     ///   - entry context / kernel stack frame for the new image
     /// </summary>
-    public static int Execve(int pathPtr, int argvPtr)
+    public static int Execve(int pathPtr, long argvPtr)
     {
         int self = GetCurrentId();
         if (self < 0)
@@ -115,8 +116,11 @@ public static partial class Process
 
         int __elfLk = ElfLoadLock();
 
+        // The caller's, before the loader leaves KernelCr3 loaded: every
+        // refusal below goes back to it.
+        long callerCr3 = X64.ReadCR3();
         long xt0 = Prof.Now();
-        int size = LoadElfPathIntoBuf(pathPtr);
+        int size = LoadElfPathIntoBuf(pathPtr);         // (< 0: it restored the caller's itself)
         Prof.Add(16, xt0);
         if (size < 0)
         {
@@ -124,16 +128,13 @@ public static partial class Process
             return -1;
         }
 
-        long savedCr3 = X64.ReadCR3();
-        X64.WriteCR3(KernelCr3);
-
         // the program, and its interpreter if it has one (ProgramLoad.cs)
         int planErr = PlanProgram(ElfImage.Base, size, takenInterpOff);
         if (planErr != 0)
         {
             Terminal.WriteLine("Execve: bad ELF");
             ElfImage.Release();
-            X64.WriteCR3(savedCr3);
+            X64.WriteCR3(callerCr3);
             ElfLoadUnlock(__elfLk);
             return Capability.Fail(planErr);              // Linux: ENOEXEC - not a format it executes
         }
@@ -147,7 +148,7 @@ public static partial class Process
         if (newCr3 == 0)
         {
             ElfImage.Release();
-            X64.WriteCR3(savedCr3);
+            X64.WriteCR3(callerCr3);
             ElfLoadUnlock(__elfLk);
             return Capability.Fail(Capability.ENOMEM);
         }
@@ -159,13 +160,13 @@ public static partial class Process
         int stackTop = stackVirt + AddressSpace.UserStackSize;
         int stackFlags = Paging.Present | Paging.Writable | Paging.User | Paging.NoExecute; // W^X: data, never code
         xt0 = Prof.Now();
-        int stackErr = AddressSpace.MapRange(newCr3, stackVirt, stackTop, stackFlags);
+        long stackErr = AddressSpace.MapRange(newCr3, stackVirt, stackTop, stackFlags);
         xt0 = Prof.Add(17, xt0);
         if (stackErr != 0)
         {
             ElfImage.Release();
             AddressSpace.Free(newCr3);
-            X64.WriteCR3(savedCr3);
+            X64.WriteCR3(callerCr3);
             ElfLoadUnlock(__elfLk);
             return Capability.Fail(Capability.ENOMEM);
         }
@@ -179,7 +180,7 @@ public static partial class Process
             AddressSpace.FreeMappedRange(newCr3, imageStart, imageEnd);
             AddressSpace.FreeMappedRange(newCr3, stackVirt, stackTop);
             AddressSpace.Free(newCr3);
-            X64.WriteCR3(savedCr3);
+            X64.WriteCR3(callerCr3);
             ElfLoadUnlock(__elfLk);
             return Capability.Fail(Capability.EINVAL);
         }
@@ -292,9 +293,9 @@ public static partial class Process
 
     /// <summary>
     /// Shared path loader: validate user path, take the staged image under
-    /// KernelCr3. Returns byte size, or -1 with errno set. Leaves CR3 as
-    /// KernelCr3 on success (caller restores if needed); restores caller's
-    /// CR3 on failure.
+    /// KernelCr3. Returns byte size, or -1 with errno set. Leaves KernelCr3
+    /// loaded on success - a caller that comes back to its process must have
+    /// read CR3 before this call; restores the caller's on failure.
     /// </summary>
     // where the staged image's interpreter starts (0 = none) - FsTakenInterp
     // at LoadElfPathIntoBuf; spawnInterpOff hands it to CreateFromElf
@@ -348,10 +349,8 @@ public static partial class Process
             X64.WriteCR3(savedCr3);
             return Capability.Fail(Capability.ENOEXEC);
         }
-        // Success: stay on KernelCr3 so CreateFromElf/Execve can load.
-        // SpawnFromPath restores to saved after CreateFromElf; Execve
-        // manages CR3 itself. Restore here only on... no, leave KernelCr3.
-        // Actually SpawnFromPath expects LoadElfPath to leave KernelCr3.
+        // Success: KernelCr3 stays loaded, both callers build the new address
+        // space under it. Each has kept its caller's CR3 from before this call.
         return size;
     }
 
@@ -482,8 +481,8 @@ public static partial class Process
                 // every user program in this OS is linked with `ld -n`
                 // (build/build.sh's link_user_program), which deliberately
                 // disables page alignment between sections (no ALIGN()
-                // between .text/.rodata/.data/.bss in build/user.ld and
-                // every other make_ld-generated script). Enforcing
+                // between .text/.rodata/.data/.bss in the scripts that
+                // make_ld writes). Enforcing
                 // congruence modulo the PAGE size against an intentionally
                 // non-page-aligned NMAGIC layout rejects every real ELF
                 // this kernel loads. This loader's own copy logic doesn't

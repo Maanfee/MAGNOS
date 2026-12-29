@@ -31,7 +31,7 @@
 ; offsets inside a machine area
 %define AREA_FSBASE 144
 %define AREA_FPU 256
-; shared-memory objects in the whole system (SHM.MAX_SHM; 16 until 2026-11-28):
+; shared-memory objects in the whole system (SHM.MAX_SHM):
 ; every RPC channel is one (FAT32, RAMFS, BLOCK, the disk server and driver,
 ; the network, the console ...). At most 64: a handle keeps the object in 6
 ; bits (SHM.HandleIdBits). Each holds up to 64 KiB of frames while it lives.

@@ -140,7 +140,7 @@ namespace M12.Bootstrapper
             }
         }
 
-        private void btnCopyToWSL_Click(object sender, EventArgs e)
+        private async void btnCopyToWSL_Click(object sender, EventArgs e)
         {
             try
             {
@@ -153,16 +153,9 @@ namespace M12.Bootstrapper
                 string rootDirectory = Directory.GetParent(baseDirectory)!.Parent!.FullName;
                 string asmSourcePath = Path.Combine(rootDirectory, "bin", "asm");
                 string userAsmPath = Path.Combine(asmSourcePath, "user"); // the user folder
-                // build.sh/run.sh/linker.ld/user.ld now live under build/
-                // (moved out of the repo root) - see build/build.sh's own
-                // make_ld for why LinkUserPath (built from "user.ld", not
-                // "linker-user.ld") stays a no-op today either way: it
-                // regenerates that file fresh from the current entry point
-                // on every build, so this copy is never actually load-
-                // bearing - kept only for parity with LinkPath.
+                // build.sh writes the programs' linker scripts itself (make_ld)
                 string buildDirectory = Path.Combine(rootDirectory, "build");
                 string LinkPath = Path.Combine(buildDirectory, "linker.ld");
-                string LinkUserPath = Path.Combine(buildDirectory, "user.ld");
                 string BuildPath = Path.Combine(buildDirectory, "build.sh");
                 string RunPath = Path.Combine(buildDirectory, "run.sh");
 
@@ -206,6 +199,20 @@ namespace M12.Bootstrapper
                     }
 
                     string fileName = Path.GetFileName(filePath);
+                    string sep = Path.DirectorySeparatorChar.ToString();
+                    // The garbage collector library (lib/M12.GC/X64): one object for
+                    // the kernel and the programs, in gc/. ARM64 is not built.
+                    if (filePath.IndexOf($"{sep}M12.GC{sep}", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        if (filePath.IndexOf($"{sep}M12.GC{sep}X64{sep}", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            string gcAsmPath = Path.Combine(asmSourcePath, "gc");
+                            Directory.CreateDirectory(gcAsmPath);
+                            File.Copy(filePath, Path.Combine(gcAsmPath, fileName), true);
+                            txtResult.AppendText($"📁 gc/: {fileName}{Environment.NewLine}");
+                        }
+                        continue;
+                    }
                     bool fromUserProject =
                         filePath.IndexOf("M12.User", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         filePath.IndexOf($"{Path.DirectorySeparatorChar}user{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -258,8 +265,6 @@ namespace M12.Bootstrapper
 
                 // copy linker.ld, build.sh, run.sh
                 CopyFile(LinkPath, Path.Combine(WSLPath, "linker.ld"));
-                if (File.Exists(LinkUserPath))
-                    CopyFile(LinkUserPath, Path.Combine(WSLPath, "user.ld"));
                 CopyFile(BuildPath, Path.Combine(WSLPath, "build.sh"));
                 CopyFile(RunPath, Path.Combine(WSLPath, "run.sh"));
 
@@ -290,21 +295,12 @@ namespace M12.Bootstrapper
                     }
                 }
 
-                // the EFI loader's C source (os/M12.EfiLoader): build.sh builds
-                // EFI/BOOT/BOOTX64.EFI from it (the only boot path: UEFI)
-                string efiDir = Path.Combine(rootDirectory, "os", "M12.EfiLoader");
-                if (Directory.Exists(efiDir))
-                {
-                    Directory.CreateDirectory(Path.Combine(WSLPath, "efiloader"));
-                    foreach (string f in Directory.GetFiles(efiDir, "*.c"))
-                        CopyFile(f, Path.Combine(WSLPath, "efiloader", Path.GetFileName(f)));
-                }
-
                 txtResult.AppendText(new string('-', 50) + Environment.NewLine);
                 txtResult.AppendText("✓ Copying completed successfully!");
                 txtResult.ForeColor = Color.Green;
 
                 txtResult.ScrollToCaret();
+                await ShutdownWsl();
             }
             catch (Exception ex)
             {
@@ -396,6 +392,25 @@ namespace M12.Bootstrapper
             }
         }
 
+        /// <summary>disk.img of the build just made -> bin\magnos-usb.img, the image
+        /// "Image to USB" writes. A failure does not stop the run; the old copy is
+        /// gone then, so an image of an earlier build is never written by mistake.</summary>
+        private async Task CopyUsbImage()
+        {
+            string target = UsbImage.ImagePath, part = target + ".part";
+            try
+            {
+                File.Delete(target);
+                await Task.Run(() => File.Copy(@$"\\wsl.localhost\{WslDistro}\{WslBinDir}\disk.img", part, true));
+                File.Move(part, target);
+                txtResult.AppendText($"✓ USB image: {target}{Environment.NewLine}");
+            }
+            catch (Exception ex)
+            {
+                txtResult.AppendText($"✗ USB image not copied: {ex.Message}{Environment.NewLine}");
+            }
+        }
+
         private async Task<bool> WSLRun()
         {
             try
@@ -464,6 +479,12 @@ namespace M12.Bootstrapper
                     process.StartInfo.RedirectStandardError = true;
                     process.StartInfo.StandardOutputEncoding = System.Text.Encoding.UTF8;
                     process.StartInfo.StandardErrorEncoding = System.Text.Encoding.UTF8;
+                    // wsl.exe writes its own messages in UTF-16 without this
+                    process.StartInfo.Environment["WSL_UTF8"] = "1";
+
+                    // The scripts' tools write notes and warnings to stderr too:
+                    // shown as they come, and marked as errors only if the script fails.
+                    var errors = new Queue<string>();
 
                     process.OutputDataReceived += (sender, args) =>
                     {
@@ -484,9 +505,11 @@ namespace M12.Bootstrapper
                         {
                             txtResult.Invoke(new Action(() =>
                             {
-                                txtResult.AppendText($"[ERR] {args.Data}{Environment.NewLine}");
-                                txtResult.ForeColor = Color.Red;
+                                txtResult.AppendText($"{args.Data}{Environment.NewLine}");
                                 txtResult.ScrollToCaret();
+                                errors.Enqueue(args.Data);
+                                if (errors.Count > 20)
+                                    errors.Dequeue();
                             }));
                         }
                     };
@@ -496,10 +519,21 @@ namespace M12.Bootstrapper
                     process.BeginErrorReadLine();
                     process.WaitForExit();
 
-                    return process.ExitCode == 0;
+                    if (process.ExitCode == 0)
+                        return true;
+                    txtResult.Invoke(new Action(() =>
+                    {
+                        txtResult.AppendText($"{scriptName} ended with exit code {process.ExitCode}. The last lines it wrote to stderr:{Environment.NewLine}");
+                        foreach (string line in errors)
+                            txtResult.AppendText($"[ERR] {line}{Environment.NewLine}");
+                        txtResult.ForeColor = Color.Red;
+                        txtResult.ScrollToCaret();
+                    }));
+                    return false;
                 }
-                catch
+                catch (Exception ex)
                 {
+                    txtResult.Invoke(new Action(() => txtResult.AppendText($"[ERR] {scriptName}: {ex.Message}{Environment.NewLine}")));
                     return false;
                 }
             });

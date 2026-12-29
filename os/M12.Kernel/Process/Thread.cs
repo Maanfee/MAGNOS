@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 /// <summary>
@@ -90,14 +91,18 @@ public static partial class Process
     /// <summary>clone(CLONE_THREAD ...): a new thread of the caller's group,
     /// starting at the instruction after the caller's `syscall` with rax = 0,
     /// rsp = newsp and FS base = tls (CLONE_SETTLS). Returns its tid.</summary>
-    private static long CloneThread(int self, long flags, long newsp, long ptid, long ctid, long tls)
+    /// <summary>entry != 0: a C# program's thread (NativeThread.cs) - it
+    /// starts there, and has no fault routine of its own yet.</summary>
+    private static long CloneThread(int self, long flags, long newsp, long ptid, long ctid, long tls, int entry)
     {
         ThreadEnsure();
         long known = THREAD_FLAGS | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
         if ((flags & THREAD_FLAGS) != THREAD_FLAGS || (flags & ~known) != 0)
             return Err(Capability.EINVAL);           // a thread shares everything, or it is not one here
-        int pt = Ptr(ptid);
-        int ct = Ptr(ctid);
+        // the tid words and the stack whole (64-bit plan step 4.5: a native
+        // thread's stack and TCB come from the high window)
+        long pt = ptid < 0 ? -1 : ptid;
+        long ct = ctid < 0 ? -1 : ctid;
         if (((flags & CLONE_PARENT_SETTID) != 0 && (pt < 0 || UserAccess.IsValidUserBufferForWrite(pt, 4) == 0))
             || ((flags & (CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)) != 0 && (ct < 0 || UserAccess.IsValidUserBufferForWrite(ct, 4) == 0)))
             return Err(Capability.EFAULT);
@@ -116,15 +121,21 @@ public static partial class Process
         // the address space: no second thread for it (ProcessSignal.NativeRefused)
         if (Signal.HasNativeHandler(MmOf(self)) != 0)
             return Err(M12.Abi.SyscallABI.EOPNOTSUPP);
-        if (newsp < 8 || newsp > 0x7FFFFFFFL
-            || UserAccess.IsValidUserBufferForWrite((int)newsp - 8, 8) == 0)
+        if (newsp < 8 || UserAccess.IsValidUserBufferForWrite(newsp - 8, 8) == 0)
             return Err(Capability.EFAULT);
 
         // pending exits at the VFS server first (a slot is not reused before
         // its exit is acknowledged): blocks and re-issues this clone
-        Table[self].LalPost = LP_PLAIN;
-        FsBarrier(M12.Abi.SyscallABI.SYS_FORK);
-        Table[self].LalPost = LP_NONE;
+        if (entry == 0)
+        {
+            Table[self].LalPost = LP_PLAIN;
+            FsBarrier(M12.Abi.SyscallABI.SYS_FORK);
+            Table[self].LalPost = LP_NONE;
+        }
+        else
+        {
+            FsBarrier(M12.Abi.SyscallABI.SYS_THREAD_CREATE);
+        }
 
         int lk = ElfLoadLock();
         int leader = MmOf(self);
@@ -173,6 +184,11 @@ public static partial class Process
         GroupOnCreate(t, leader);
         Table[t].ExHandler = Table[leader].ExHandler;
         Table[t].ExDepthAddr = Table[leader].ExDepthAddr;
+        if (entry != 0)
+        {
+            Table[t].ExHandler = 0;                 // SYS_EX_HANDLER names this thread's own try-frame count
+            Table[t].ExDepthAddr = 0;
+        }
         Table[t].ExitCode = 0;
         Table[t].WaitTarget = -2;
         Table[t].PendingReap = -1;
@@ -193,6 +209,11 @@ public static partial class Process
             Memory.WriteU64(ContextAddr(t) + CTX_RSP, newsp);
         if ((flags & CLONE_SETTLS) != 0)
             SetFsBase(t, tls);
+        if (entry != 0)
+        {
+            Memory.WriteU64(ContextAddr(t) + CTX_RIP, entry);
+            Memory.WriteU64(ContextAddr(t) + M12.Abi.ProcessContext.CTX_RBP, 0);      // the end of its frame chain
+        }
         Capability.CopyOnFork(self, t);
         Signal.InitThread(self, t);                 // the creator's mask, nothing pending
         if (Table[leader].GroupStopSig != 0)
@@ -223,13 +244,13 @@ public static partial class Process
     {
         if (Table != null && Table[pid].RobustHead != 0)
         {
-            int head = (int)Table[pid].RobustHead;
+            long head = Table[pid].RobustHead;      // whole (step 4.8)
             Table[pid].RobustHead = 0;
             WalkRobustList(pid, head);
         }
         if (Table != null && Table[pid].LalClearTid != 0)
         {
-            int a = Table[pid].LalClearTid;
+            long a = Table[pid].LalClearTid;
             Table[pid].LalClearTid = 0;
             if (UserCopy.WriteU32ToUser(a, 0) == UserCopy.OK)
                 FutexWake(MmOf(pid), a, 1, -1);
@@ -264,7 +285,7 @@ public static partial class Process
 
     // struct robust_list_head { next; futex_offset; list_op_pending } - each
     // entry's lock word is at entry + futex_offset (bounded walk, as Linux)
-    private static void WalkRobustList(int pid, int head)
+    private static void WalkRobustList(int pid, long head)
     {
         if (UserCopy.CanRead(head, 24) == 0)
             return;
@@ -276,9 +297,9 @@ public static partial class Process
         {
             if (next != pending)
                 RobustOwnerDied(pid, next + off);
-            if (Ptr(next) < 0 || UserCopy.CanRead((int)next, 8) == 0)
+            if (Ptr(next) < 0 || UserCopy.CanRead(next, 8) == 0)
                 break;
-            next = UserCopy.ReadU64FromUser((int)next);
+            next = UserCopy.ReadU64FromUser(next);
             n = n + 1;
         }
         if (pending != 0)
@@ -287,7 +308,7 @@ public static partial class Process
 
     private static void RobustOwnerDied(int pid, long word)
     {
-        int w = Ptr(word);
+        long w = Ptr(word);
         if (w < 0 || (w & 3) != 0 || UserCopy.CanRead(w, 4) == 0)
             return;
         int v = (int)UserCopy.ReadU32FromUserOrFault(w);
@@ -480,7 +501,7 @@ public static partial class Process
             return DeliverSignal(leader, sig);
         if (sig == Signal.SIGCONT || Signal.IsStopSignal(sig) != 0)
             return JobControlGroup(leader, sig);
-        int h = Signal.GetHandler(leader, sig);
+        long h = Signal.GetHandler(leader, sig);
         if (h == Signal.SIG_IGN || (h == Signal.SIG_DFL && Signal.DefaultActionIsTerminate(sig) == 0))
             return 0;
         int t = ProcessTarget(leader, sig);
@@ -503,7 +524,7 @@ public static partial class Process
     /// one: one thread.</summary>
     private static int JobControlGroup(int leader, int sig)
     {
-        int h = Signal.GetHandler(leader, sig);
+        long h = Signal.GetHandler(leader, sig);
         if (sig != Signal.SIGCONT && sig != Signal.SIGSTOP && h != Signal.SIG_DFL)
         {
             int ht = ProcessTarget(leader, sig);
@@ -612,7 +633,7 @@ public static partial class Process
     {
         ThreadEnsure();
         int cmd = op & ~(FUTEX_PRIVATE | FUTEX_CLOCK_REALTIME);
-        int ua = Ptr(uaddrL);
+        long ua = Ptr(uaddrL);
         if (ua < 0)
             return Err(Capability.EFAULT);
         if ((ua & 3) != 0)
@@ -634,7 +655,7 @@ public static partial class Process
             long deadline = 0;
             if (arg4 != 0)
             {
-                int tp = Ptr(arg4);
+                long tp = Ptr(arg4);
                 if (tp < 0)
                     return Err(Capability.EFAULT);
                 long ms = TimespecMs(tp);
@@ -672,19 +693,8 @@ public static partial class Process
                 return Err(Capability.EAGAIN);
             // block: woken by FUTEX_WAKE (0), the deadline (-ETIMEDOUT) or a
             // caught signal (-EINTR) - converted at resume (LalResume)
-            futexWaits = futexWaits + 1;
-            futexArrivals = futexArrivals + 1;
-            Table[pid].FutexSeq = futexArrivals;
-            Table[pid].FutexMm = mm;
-            Table[pid].FutexBits = bits;
             Table[pid].LalPost = LP_PLAIN;
-            BlockCurrent(WAITREASON_FUTEX, ua);
-            if (deadline != 0)
-            {
-                Table[pid].SleepUntil = deadline;
-                Scheduler.Sleep(pid);
-            }
-            SwitchToNext();
+            FutexBlock(pid, mm, ua, bits, deadline);
             return 0;                               // unreachable
         }
         if (cmd == FUTEX_WAKE || cmd == FUTEX_WAKE_BITSET)
@@ -702,7 +712,7 @@ public static partial class Process
         }
         if (cmd == FUTEX_REQUEUE || cmd == FUTEX_CMP_REQUEUE)
         {
-            int ua2 = Ptr(uaddr2L);
+            long ua2 = Ptr(uaddr2L);
             if (ua2 < 0)
                 return Err(Capability.EFAULT);
             if ((ua2 & 3) != 0)
@@ -727,7 +737,7 @@ public static partial class Process
                 int w = FutexFirstWaiter(mm, ua, -1);
                 if (w < 0)
                     break;
-                Table[w].WaitObject = ua2;
+                Table[w].FutexAddr = ua2;
                 futexArrivals = futexArrivals + 1;
                 Table[w].FutexSeq = futexArrivals;
                 moved = moved + 1;
@@ -740,6 +750,25 @@ public static partial class Process
         return Err(Capability.ENOSYS);              // PI futexes, FUTEX_WAKE_OP
     }
 
+    // pid (current) waits on (mm, ua); deadline in us, 0 none. Never returns:
+    // the waker, the deadline or a signal sets its result.
+    private static void FutexBlock(int pid, int mm, long ua, int bits, long deadline)
+    {
+        futexWaits = futexWaits + 1;
+        futexArrivals = futexArrivals + 1;
+        Table[pid].FutexSeq = futexArrivals;
+        Table[pid].FutexMm = mm;
+        Table[pid].FutexBits = bits;
+        Table[pid].FutexAddr = ua;                // the word, 64 bits (step 4.4)
+        BlockCurrent(WAITREASON_FUTEX, 0);
+        if (deadline != 0)
+        {
+            Table[pid].SleepUntil = deadline;
+            Scheduler.Sleep(pid);
+        }
+        SwitchToNext();
+    }
+
     // Linux get_futex_key: an address outside user space is EFAULT for
     // every op; a shared (not FUTEX_PRIVATE) futex is keyed by its page, so
     // that page must be mapped and, being anonymous memory here, writable
@@ -747,7 +776,7 @@ public static partial class Process
     // private one is only an address - FUTEX_WAKE on an unmapped private
     // word finds no waiter and returns 0, as on Linux (WAIT reads the word
     // and faults there).
-    private static int FutexAddrOk(int ua, int op)
+    private static int FutexAddrOk(long ua, int op)
     {
         if (UserAccess.IsUserRange(ua, 4) == 0)
             return 0;
@@ -757,14 +786,14 @@ public static partial class Process
     }
 
     // the waiter on (mm, uaddr) that came first, -1 if none
-    private static int FutexFirstWaiter(int mm, int ua, int bits)
+    private static int FutexFirstWaiter(int mm, long ua, int bits)
     {
         int best = -1;
         int p = 0;
         while (p < SlotCap)
         {
             if (Table[p].State == STATE_BLOCKED && Table[p].WaitReason == WAITREASON_FUTEX
-                && Table[p].WaitObject == ua && Table[p].FutexMm == mm && (Table[p].FutexBits & bits) != 0
+                && Table[p].FutexAddr == ua && Table[p].FutexMm == mm && (Table[p].FutexBits & bits) != 0
                 && (best < 0 || Table[p].FutexSeq < Table[best].FutexSeq))
                 best = p;
             p = p + 1;
@@ -774,7 +803,7 @@ public static partial class Process
 
     /// <summary>Wake up to n waiters of (mm, uaddr) whose bitset meets bits,
     /// first come first; returns how many.</summary>
-    private static int FutexWake(int mm, int ua, int n, int bits)
+    private static int FutexWake(int mm, long ua, int n, int bits)
     {
         if (Table == null)
             return 0;

@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 public static partial class Process
@@ -242,8 +243,8 @@ public static partial class Process
         Table[pid].EntryPoint = Table[mmParent].EntryPoint;
         Table[pid].Parent = parentPid;
         GroupOnCreate(pid, parentPid);
-        Table[pid].ExHandler = Table[mmParent].ExHandler;       // same image, same runtime
-        Table[pid].ExDepthAddr = Table[mmParent].ExDepthAddr;
+        Table[pid].ExHandler = Table[parentPid].ExHandler;       // same image, same runtime, the forking thread's TCB
+        Table[pid].ExDepthAddr = Table[parentPid].ExDepthAddr;
         Table[pid].ExitCode = 0;
         Table[pid].WaitTarget = -2;
         Table[pid].PendingReap = -1;
@@ -444,7 +445,7 @@ public static partial class Process
     }
 
     // --- CHANGED: now takes rip too, and prints both in hex for nm/objdump lookup ---
-    public static void OnUserFault(int cr2, int rip)
+    public static void OnUserFault(long cr2, int rip)
     {
         Bkl.HoldForEntry(4);
         Terminal.Write("VM: user PF kill pid=");
@@ -479,11 +480,11 @@ public static partial class Process
         return lastFaultWhere;
     }
 
-    private static void KillNotice(int vector, int rip, int cr2)
+    private static void KillNotice(int vector, int rip, long cr2)
     {
         lastFaultPid1 = PidOfSlot(GetCurrentId()) + 1;   // its Pid: read after the reap
         lastFaultRip = rip;
-        lastFaultWhere = cr2;
+        lastFaultWhere = cr2 == (int)cr2 ? (int)cr2 : int.MinValue;   // PI_LAST_FAULT is an int: past 2 GB as before
         if (vector >= 0)
             lastFaultWhere = -1 - vector;
         Terminal.Write("kernel: pid ");
@@ -491,7 +492,10 @@ public static partial class Process
         if (vector < 0)
         {
             Terminal.Write(" killed: page fault at 0x");
-            Terminal.WriteHex(cr2, 8);
+            if (cr2 != (int)cr2)
+                Terminal.WriteHex(cr2, 16);              // past 2 GB: all of it
+            else
+                Terminal.WriteHex(cr2, 8);
         }
         else
         {
@@ -643,13 +647,64 @@ public static partial class Process
     /// </summary>
     private static void InitDied()
     {
-        X64.Cli();
-        Terminal.WriteLine("FATAL: init (pid 1) exited - halting");
-        while (true) { X64.Hlt(); }
+        PanicScreen.Stop("FATAL: init (pid 1) exited");
+    }
+
+    private static int reapsInUse;           // Reap found the address space in use (PI_CHECK: must stay 0)
+
+    public static int ReapsInUse()
+    {
+        return reapsInUse;
+    }
+
+    /// <summary>Who still uses address space cr3 besides the dead process pid
+    /// (-1: anyone counts): CPU c that has it loaded (c + 1), or slot s, a
+    /// thread or a vfork child living in it (-s); 0 nobody. A CPU's word is
+    /// its own, but every switch is made under the big kernel lock, which the
+    /// caller holds. The tables a CPU loads for a moment (EnterClient ...) are not in
+    /// its word; only the lock's holder can be in such a moment, so this CPU's
+    /// CR3 itself is looked at, too (Bkl.CheckCr3 proves the rest).</summary>
+    public static int AddressSpaceUser(long cr3, int pid)
+    {
+        if (X64.ReadCR3() == cr3)
+            return SMP.CurrentCpu() + 1;
+        int c = SMP.CpuCount() - 1;
+        while (c >= 0)
+        {
+            if (SMP.IsOnline(c) != 0 && CpuArea.Get64(c, M12.Abi.PerCpu.PCPU_CR3) == cr3)
+                return c + 1;
+            c = c - 1;
+        }
+        int s = 1;
+        while (s < SlotCap)
+        {
+            if (s != pid && Table[s].Cr3 == cr3 && Table[s].State != STATE_EMPTY)
+                return -s;
+            s = s + 1;
+        }
+        return 0;
+    }
+
+    /// <summary>PI_SMP 167: slot s's address space (a process that waits, no
+    /// CPU on it) loaded here for a moment, as EnterClient does: AddressSpaceUser
+    /// says this CPU then and nobody before and after. 1, 0 it does not, -1 no
+    /// such process.</summary>
+    public static int AddressSpaceUserTest(int s)
+    {
+        if (s < 1 || s >= SlotCap || Table[s].State != STATE_BLOCKED || Table[s].Cr3 == 0
+            || AddressSpaceUser(Table[s].Cr3, s) != 0)
+            return -1;
+        long was = X64.ReadCR3();
+        X64.WriteCR3(Table[s].Cr3);
+        int during = AddressSpaceUser(Table[s].Cr3, s);
+        X64.WriteCR3(was);
+        return during == SMP.CurrentCpu() + 1 && AddressSpaceUser(Table[s].Cr3, s) == 0 ? 1 : 0;
     }
 
     /// <summary>
-    /// Free stacks + page tables and mark slot EMPTY.
+    /// Free stacks + page tables and mark slot EMPTY. The process is dead, its
+    /// threads are gone (EndGroupForExit / KillOne) and no CPU has its tables
+    /// loaded (UseKernelAddressSpace before a CPU idles): checked first.
     /// </summary>
     private static void Reap(int pid)
     {
@@ -660,6 +715,15 @@ public static partial class Process
             return;
 
         long cr3 = Table[pid].Cr3;
+        int user = cr3 != 0 ? AddressSpaceUser(cr3, pid) : 0;
+        if (user != 0)
+        {
+            // Never seen; if it is, the space stays (lost memory) - freed, it
+            // would be a CPU walking page tables that are someone else's data
+            reapsInUse = reapsInUse + IpcViolation(60, pid, user);
+            VMA.ForgetRows(pid);
+            cr3 = 0;
+        }
         if (cr3 != 0)
         {
             // Free private image, heap, and stack using the recorded bounds
@@ -1078,6 +1142,7 @@ public static partial class Process
         bad = bad + CompareMappings(pcr3, ccr3, Table[parent].UserStackVirt, Table[parent].UserStackTop, child);
         bad = bad + CompareMappings(pcr3, ccr3, AddressSpace.ShmBase, AddressSpace.ShmWindowEnd, child);
         bad = bad + CompareMappings(pcr3, ccr3, VMA.SignalWindowEnd, AddressSpace.MmapWindowEnd, child);
+        bad = bad + CompareMappings(pcr3, ccr3, AddressSpace.HighBase, AddressSpace.HighEnd, child);
         // the signal window: present on both sides, own frames, same bits
         int sw = VMA.SignalTrampolineBase;
         while (sw < VMA.SignalWindowEnd)
@@ -1092,26 +1157,123 @@ public static partial class Process
         return bad;
     }
 
-    private static int CompareMappings(long pcr3, long ccr3, int start, int end, int child)
+    /// <summary>PI_SMP 168: CompareMappings on two address spaces made here -
+    /// pages on both sides of a 2 MB and a 1 GB border, a page table on one side
+    /// only, an empty one, another frame, other permission bits. 0, the first
+    /// step that counted wrong, or -1 (no memory).</summary>
+    public static int CompareTest()
+    {
+        const int F = Memory.FrameSize;
+        long g = AddressSpace.HighBase + 0x40000000;     // a 1 GB border
+        long m = g + 0x40000000 + 0x200000;              // a 2 MB one
+        long p = AddressSpace.Create(KernelCr3, 0, 0, AddressSpace.UserStackEnd);
+        long c = AddressSpace.Create(KernelCr3, 0, 0, AddressSpace.UserStackEnd);
+        long f = Memory.AllocFrame();
+        long f2 = Memory.AllocFrame();
+        int r = p == 0 || c == 0 || f == 0 || f2 == 0 ? -1 : 0;
+        int rw = Paging.Present | Paging.User | Paging.Writable;
+        int i = 0;
+        while (i < 4 && r == 0)
+        {
+            long at = (i < 2 ? g : m) - ((i & 1) == 0 ? F : 0);      // the page before each border, the page after
+            if (AddressSpace.Map(p, at, f, rw) != 0 || AddressSpace.Map(c, at, f, rw) != 0)
+                r = -1;
+            i = i + 1;
+        }
+        if (r == 0 && Differ(p, c) != 0)
+            r = 1;
+        // both have a table: a page only one of them maps
+        i = 0;
+        while (i < 4 && r == 0)
+        {
+            long at = (i < 2 ? g : m) - ((i & 1) == 0 ? F : 0);
+            AddressSpace.Unmap(c, at);
+            if (Differ(p, c) != 1 || Differ(c, p) != 1)
+                r = 2 + i;
+            if (AddressSpace.Map(c, at, f, rw) != 0)
+                r = -1;
+            i = i + 1;
+        }
+        // the end of the range: the page after the 1 GB border is not in it
+        if (r == 0)
+        {
+            AddressSpace.Unmap(c, g);
+            if (CompareMappings(p, c, AddressSpace.HighBase, g, -1) != 0 || CompareMappings(p, c, AddressSpace.HighBase, g + F, -1) != 1)
+                r = 6;
+            if (AddressSpace.Map(c, g, f, rw) != 0)
+                r = -1;
+        }
+        // one has a table (and a directory) the other has not
+        long far = g + 5L * 0x40000000;
+        if (r == 0 && AddressSpace.Map(p, far, f, rw) != 0)
+            r = -1;
+        if (r == 0 && (AddressSpace.SourcePt(p, far) == 0 || AddressSpace.SourcePt(c, far) != 0 || Differ(p, c) != 1 || Differ(c, p) != 1))
+            r = 7;
+        // ... an empty one: the same memory
+        if (r == 0)
+        {
+            AddressSpace.Unmap(p, far);
+            if (AddressSpace.SourcePt(p, far) == 0 || Differ(p, c) != 0 || Differ(c, p) != 0)
+                r = 8;
+        }
+        if (r == 0 && (AddressSpace.Map(c, m, f2, rw) != 0 || Differ(p, c) != 1))
+            r = 9;
+        if (r == 0 && (AddressSpace.Map(c, m, f, rw & ~Paging.Writable) != 0 || Differ(p, c) != 1))
+            r = 10;
+        if (p != 0)
+            AddressSpace.Free(p);
+        if (c != 0)
+            AddressSpace.Free(c);
+        if (f != 0)
+            Memory.ReleaseFrame(f);
+        if (f2 != 0)
+            Memory.ReleaseFrame(f2);
+        return r;
+    }
+
+    private static int Differ(long a, long b)
+    {
+        return CompareMappings(a, b, AddressSpace.HighBase, AddressSpace.HighEnd, -1);
+    }
+
+    private static int CompareMappings(long pcr3, long ccr3, long start, long end, int child)
     {
         int bad = 0;
-        int page = start & -Memory.FrameSize;
+        long page = start & -Memory.FrameSize;
         while (page < end)
         {
             // past the holes of both (a page either side maps is compared)
-            int np = AddressSpace.NextTablePage(pcr3, page, end);
-            int nc = AddressSpace.NextTablePage(ccr3, page, end);
+            long np = AddressSpace.NextTablePage(pcr3, page, end);
+            long nc = AddressSpace.NextTablePage(ccr3, page, end);
             page = np < nc ? np : nc;
             if (page >= end)
                 break;
-            long pp = AddressSpace.ReadPte(pcr3, page);
-            long cp = AddressSpace.ReadPte(ccr3, page);
-            if ((pp == 0 && cp != 0) || (pp != 0 && cp == 0))
-                bad = bad + IpcViolation(41, child, page);
-            else if (pp != 0 && ((pp & Paging.PhysMask) != (cp & Paging.PhysMask)
-                     || (pp & PTE_COMPARE) != (cp & PTE_COMPARE)))
-                bad = bad + IpcViolation(42, child, page);
-            page = page + Memory.FrameSize;
+            // a page table at a time (as CloneRange). munmap leaves its page
+            // tables, empty, until the process ends: with six walks a page, a
+            // process that had mapped and unmapped 6 GB held the big kernel
+            // lock 6.5 s in every fork (`test himem` 115)
+            long pieceEnd = AddressSpace.PieceEnd(page, end);
+            long ppt = AddressSpace.SourcePt(pcr3, page);
+            long cpt = AddressSpace.SourcePt(ccr3, page);
+            while (page < pieceEnd)
+            {
+                long at = ((page >> 12) & 511) * 8;
+                long pp = ppt != 0 ? Memory.ReadU64(ppt + at) : 0;
+                long cp = cpt != 0 ? Memory.ReadU64(cpt + at) : 0;
+                if ((pp & Paging.Present) == 0)
+                    pp = 0;
+                if ((cp & Paging.Present) == 0)
+                    cp = 0;
+                int rule = 0;
+                if ((pp == 0 && cp != 0) || (pp != 0 && cp == 0))
+                    rule = 41;
+                else if (pp != 0 && ((pp & Paging.PhysMask) != (cp & Paging.PhysMask)
+                         || (pp & PTE_COMPARE) != (cp & PTE_COMPARE)))
+                    rule = 42;
+                if (rule != 0)
+                    bad = bad + (child < 0 ? 1 : IpcViolation(rule, child, (int)page));   // the low half (a report); child -1: CompareTest
+                page = page + Memory.FrameSize;
+            }
         }
         return bad;
     }

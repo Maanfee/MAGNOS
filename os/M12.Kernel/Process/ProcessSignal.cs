@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 public static partial class Process
@@ -82,6 +83,14 @@ public static partial class Process
             return;
         EnsureSyscallTables();
         Table[pid].CurrentSyscall = number;
+        // Not one of the LAL's own (Native sets LalPost first): this call came
+        // through int 0x80 / 0x81. A restart of it re-issues its own number:
+        // LalLast stayed 1 after a native program's first `syscall`, and its
+        // fork that had to wait for a pending exit ran the native call with
+        // the last Linux number instead - the parent got that call's result,
+        // 0 for example, and went on as the child (`test lal` 140)
+        if (Table[pid].LalPost == LP_NONE)
+            Table[pid].LalLast = 0;
     }
 
     /// <summary>
@@ -91,16 +100,19 @@ public static partial class Process
     /// result - the result goes into the saved context, the frame is built
     /// over it, and the process resumes in the handler. Otherwise returns r.
     /// </summary>
-    public static int AfterSyscall(int r)
+    public static long AfterSyscall(long r)
     {
         int pid = GetCurrentId();
         if (pid < 0 || pid >= SlotCap)
             return r;
         EnsureSyscallTables();
         Table[pid].CurrentSyscall = -1;
-        if (Signal.Deliverable(pid) == 0 && Signal.IsSuspended(pid) == 0)
+        if (Signal.Deliverable(pid) == 0 && Signal.IsSuspended(pid) == 0 && Table[pid].Held == 0)
             return r;
-        LalSetReturn(pid, r);              // a LAL call: its Linux result shape
+        if (r != (int)r && Table[pid].LalPost == LP_NONE)
+            Memory.WriteU64(ContextAddr(pid) + M12.Abi.ProcessContext.CTX_RAX, r);   // a 64-bit result (step 4.1)
+        else
+            LalSetReturn(pid, (int)r);     // a LAL call: its Linux result shape
         DeliverPending(pid);
         ProcessIretq(pid);
         return r; // unreachable
@@ -127,7 +139,7 @@ public static partial class Process
         int self = GetCurrentId();
         if (sig == Signal.SIGKILL)
             return KillWithSignal(pid, self, sig);
-        int handler = Signal.GetHandler(pid, sig);
+        long handler = Signal.GetHandler(pid, sig);
         // Job control. SIGCONT always resumes a stopped process (even when
         // caught or ignored) and cancels a pending stop; a stop signal
         // cancels a pending SIGCONT and stops the process the next time it
@@ -294,7 +306,7 @@ public static partial class Process
             bad = NativeRefused(pid, handler);
         if (bad != 0)
             return Capability.Fail(bad);
-        int old = Signal.GetHandler(pid, sig);
+        int old = (int)Signal.GetHandler(pid, sig);   // a native handler: in the image, below 1 GB
         Signal.SetAction(pid, sig, handler, 0, 0);
         DiscardIfIgnored(pid, sig);
         return old;
@@ -315,7 +327,7 @@ public static partial class Process
         return 0;
     }
 
-    private static int CheckHandler(int pid, int sig, int handler)
+    private static int CheckHandler(int pid, int sig, long handler)
     {
         if (handler == Signal.SIG_DFL || handler == Signal.SIG_IGN)
         {
@@ -335,13 +347,13 @@ public static partial class Process
     // POSIX: setting a pending signal's action to ignore discards it.
     private static void DiscardIfIgnored(int pid, int sig)
     {
-        int h = Signal.GetHandler(pid, sig);
+        long h = Signal.GetHandler(pid, sig);
         if (h == Signal.SIG_IGN || (h == Signal.SIG_DFL && Signal.DefaultActionIsTerminate(sig) == 0))
             Signal.ClearPending(pid, sig);
     }
 
     /// <summary>Old sigaction: act/oldact are a 4-byte handler only.</summary>
-    public static int SysSigAction(int sig, int actPtr, int oldActPtr)
+    public static int SysSigAction(int sig, long actPtr, long oldActPtr)
     {
         int pid = GetCurrentId();
         if (pid < 0)
@@ -367,7 +379,7 @@ public static partial class Process
                 return Capability.Fail(bad);
         }
 
-        int old = Signal.GetHandler(pid, sig);
+        int old = (int)Signal.GetHandler(pid, sig);   // the old 4-byte call: a native handler
         if (oldActPtr != 0 && UserCopy.WriteU32ToUser(oldActPtr, old) != UserCopy.OK)
             return Capability.Fail(Capability.EFAULT);
         if (actPtr != 0)
@@ -383,7 +395,7 @@ public static partial class Process
     /// (12 bytes): flags = SA_RESTART | SA_NODEFER | SA_RESETHAND, mask =
     /// sa_mask. Either pointer may be NULL.
     /// </summary>
-    public static int SysSigActionEx(int sig, int actPtr, int oldActPtr)
+    public static int SysSigActionEx(int sig, long actPtr, long oldActPtr)
     {
         int pid = GetCurrentId();
         if (pid < 0)
@@ -410,7 +422,7 @@ public static partial class Process
         }
         if (oldActPtr != 0)
         {
-            Memory.WriteU32(s + 16, Signal.GetHandler(pid, sig));
+            Memory.WriteU32(s + 16, (int)Signal.GetHandler(pid, sig));
             Memory.WriteU32(s + 20, Signal.GetFlags(pid, sig));
             Memory.WriteU32(s + 24, Signal.GetHandlerMask(pid, sig));
             if (UserCopy.CopyToUser(oldActPtr, s + 16, 12) != UserCopy.OK)
@@ -430,7 +442,7 @@ public static partial class Process
     /// SIG_SETMASK with *set; set NULL = only read. SIGKILL stays
     /// unblockable. A pending signal that becomes unblocked is delivered
     /// before this call returns (Syscall.Handle -> AfterSyscall).</summary>
-    public static int SysSigProcMask(int how, int setPtr, int oldPtr)
+    public static int SysSigProcMask(int how, long setPtr, long oldPtr)
     {
         int pid = GetCurrentId();
         if (pid < 0)
@@ -464,7 +476,7 @@ public static partial class Process
     }
 
     /// <summary>sigpending(set): the signals pending while blocked.</summary>
-    public static int SysSigPending(int setPtr)
+    public static int SysSigPending(long setPtr)
     {
         int pid = GetCurrentId();
         if (pid < 0)
@@ -481,7 +493,7 @@ public static partial class Process
     /// then the old mask is back and the call returns -1 / EINTR - always,
     /// as in POSIX. The old mask is what the handler frame restores.
     /// </summary>
-    public static int SysSigSuspend(int maskPtr)
+    public static int SysSigSuspend(long maskPtr)
     {
         int pid = GetCurrentId();
         if (pid < 0)
@@ -513,6 +525,8 @@ public static partial class Process
     private static int DeliverPending(int pid)
     {
         EnsureSyscallTables();
+        if (Table[pid].Held != 0)
+            HoldSelf(pid);                                // its program's GC marks (NativeThread.cs): not now
         int redirected = 0;
         while (redirected == 0)
         {
@@ -525,7 +539,7 @@ public static partial class Process
             if (sig >= Signal.MAX_SIGNALS)
                 break;
             Signal.TakePending(pid, sig);                 // its own, else its process's shared one
-            int handler = Signal.GetHandler(pid, sig);
+            long handler = Signal.GetHandler(pid, sig);
             if (Signal.IsStopSignal(sig) != 0 && (sig == Signal.SIGSTOP || handler == Signal.SIG_DFL))
                 StopSelf(pid, sig);                       // returns only via SIGCONT's resume
             if (sig == Signal.SIGKILL || (handler == Signal.SIG_DFL && Signal.DefaultActionIsTerminate(sig) != 0))
@@ -541,7 +555,7 @@ public static partial class Process
             if (Signal.IsLal(pid, sig) != 0)
                 pushed = PushFrameLal(pid, sig, handler);    // Linux rt_sigframe (LalSignal.cs)
             else
-                pushed = PushFrame(pid, sig, handler);
+                pushed = PushFrame(pid, sig, (int)handler);   // native: checked code in the image
             if (pushed == 0)
                 ExitCurrentWith(128 + Signal.SIGSEGV);    // no room / unwritable signal stack
             redirected = 1;
@@ -564,10 +578,10 @@ public static partial class Process
         if (s == 0)
             return 0;
         long ctx = ContextAddr(pid);
-        int rsp = (int)Memory.ReadU64(ctx + CTX_RSP);
+        long rsp = Memory.ReadU64(ctx + CTX_RSP);   // whole: a stack above 4 GB never aliases the signal page
         int top = VMA.SignalStackTop;
         if (rsp > VMA.SignalStackPage && rsp <= VMA.SignalStackTop)
-            top = rsp;                              // nested: below the running handler
+            top = (int)rsp;                         // nested: below the running handler
         int frame = ((top - FRAME_SIZE) & -16) - 8; // entry rsp: 8 mod 16, as after a call
         if (frame < VMA.SignalStackPage)
             return 0;
@@ -660,16 +674,17 @@ public static partial class Process
         Table[pid].CurrentSyscall = -1;
         long s = SigScratch();
         long ctx = ContextAddr(pid);
-        int rsp = (int)Memory.ReadU64(ctx + CTX_RSP);
+        long rsp = Memory.ReadU64(ctx + CTX_RSP);
         if (s == 0 || UserCopy.CopyFromUser(s, rsp, FRAME_SIZE - FRAME_CTX) != UserCopy.OK)
             return BadFrame();
         if (Memory.ReadU32(s + FRAME_MAGIC_OFF - FRAME_CTX) != FRAME_MAGIC)
             return BadFrame();
         long rip = Memory.ReadU64(s + CTX_RIP);
         long ursp = Memory.ReadU64(s + CTX_RSP);
-        if (rip <= 0 || rip >= UserAccess.UserPtrMax || UserAccess.UserWindowEnd((int)rip) == 0)
+        // inside a user window (the high one too, step 4.5) - the windows, not 1 GB
+        if (rip <= 0 || UserAccess.UserWindowEnd(rip) == 0)
             return BadFrame();
-        if (ursp <= 0 || ursp > UserAccess.UserPtrMax || UserAccess.UserWindowEnd((int)ursp - 1) == 0)
+        if (ursp <= 0 || UserAccess.UserWindowEnd(ursp - 1) == 0)
             return BadFrame();
         int i = 0;
         while (i < CTX_SIZE)

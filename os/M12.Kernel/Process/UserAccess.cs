@@ -23,11 +23,21 @@ public static class UserAccess
     /// True only if ptr is in the user window AND the current process
     /// address space has a Present+User mapping for that page.
     /// </summary>
-    public static int IsValidUserPtr(int ptr)
+    /// <summary>The end of the user area ptr lies in: UserPtrMax below it,
+    /// AddressSpace.HighEnd in the high window (64-bit plan step 4.3); 0 =
+    /// in neither. A buffer must end within the area it starts in.</summary>
+    public static long AreaEnd(long ptr)
     {
-        if (ptr < UserPtrMin)
-            return 0;
-        if (ptr >= UserPtrMax)
+        if (ptr >= UserPtrMin && ptr < UserPtrMax)
+            return UserPtrMax;
+        if (ptr >= AddressSpace.HighBase && ptr < AddressSpace.HighEnd)
+            return AddressSpace.HighEnd;
+        return 0;
+    }
+
+    public static int IsValidUserPtr(long ptr)
+    {
+        if (AreaEnd(ptr) == 0)
             return 0;
 
         long cr3 = Process.GetCurrentCr3();
@@ -44,9 +54,9 @@ public static class UserAccess
     /// checks are not enough: a RW+User data page is valid memory but not
     /// code.
     /// </summary>
-    public static int IsValidUserCodePtrIn(long cr3, int ptr)
+    public static int IsValidUserCodePtrIn(long cr3, long ptr)
     {
-        if (ptr < UserPtrMin || ptr >= UserPtrMax)
+        if (AreaEnd(ptr) == 0)
             return 0;
         if (cr3 == 0)
             return 0;
@@ -60,7 +70,7 @@ public static class UserAccess
     /// string afterwards still goes through UserCopy (fault-safe), so a
     /// string unmapped in between gives EFAULT, not a kernel fault.
     /// </summary>
-    public static int IsValidUserCString(int ptr)
+    public static int IsValidUserCString(long ptr)
     {
         // One fault-safe pass (UserCopy.StrLenUser): a NUL within
         // MaxStringLen bytes, all inside one user window.
@@ -72,9 +82,10 @@ public static class UserAccess
     /// <summary>
     /// Validate a writable user buffer of known length.
     /// </summary>
-    public static int IsValidUserBuffer(int ptr, int len)
+    public static int IsValidUserBuffer(long ptr, int len)
     {
-        if (ptr < UserPtrMin)
+        long areaEnd = AreaEnd(ptr);
+        if (areaEnd == 0)
             return 0;
         if (len <= 0)
             return 0;
@@ -83,7 +94,7 @@ public static class UserAccess
         // passes this check with a completely bogus range - subtracting
         // instead can't overflow, since ptr is already known non-negative
         // and bounded below UserPtrMax's own fixed, safely-small value.
-        if (len > UserPtrMax - ptr)
+        if (len > areaEnd - ptr)
             return 0;
 
         long cr3 = Process.GetCurrentCr3();
@@ -115,15 +126,16 @@ public static class UserAccess
     /// IsValidUserPtr/IsValidUserCString) need no resolve - reading a
     /// still-shared frame is always safe.
     /// </summary>
-    public static int IsValidUserBufferForWrite(int ptr, int len)
+    public static int IsValidUserBufferForWrite(long ptr, int len)
     {
-        if (ptr < UserPtrMin)
+        long areaEnd = AreaEnd(ptr);
+        if (areaEnd == 0)
             return 0;
         if (len <= 0)
             return 0;
         // (integer-overflow fix): see IsValidUserBuffer's identical
         // comment above - same bug, same fix.
-        if (len > UserPtrMax - ptr)
+        if (len > areaEnd - ptr)
             return 0;
 
         long cr3 = Process.GetCurrentCr3();
@@ -154,12 +166,14 @@ public static class UserAccess
     /// map's supervisor pages lie between the windows (e.g. above a
     /// program's image) and must stay unreachable from a user pointer.
     /// </summary>
-    public static int UserWindowEnd(int ptr)
+    public static long UserWindowEnd(long ptr)
     {
-        if (ptr < UserPtrMin || ptr >= UserPtrMax)
+        if (AreaEnd(ptr) == 0)
             return 0;
         if (Process.GetCurrentId() < 0)
             return 0;
+        if (ptr >= AddressSpace.HighBase && ptr < AddressSpace.HighEnd)
+            return AddressSpace.HighEnd;       // the high window (step 4.3)
         int imageStart = Process.CurrentImageStart();
         int imageEnd = Process.CurrentImageEnd();
         if (ptr >= imageStart && ptr < imageEnd)
@@ -167,8 +181,8 @@ public static class UserAccess
         // The heap window ends at the program break, not at the end of the
         // 4MB reservation: after sbrk shrinks, the bytes past the break in a
         // still-mapped last page are no longer heap for the kernel either.
-        int heapStart = Process.CurrentHeapStart();
-        int heapEnd = Process.CurrentHeapEnd();
+        long heapStart = Process.CurrentHeapStart();
+        long heapEnd = Process.CurrentHeapEnd();
         if (ptr >= heapStart && ptr < heapEnd)
             return heapEnd;
         int stackEnd = AddressSpace.UserStackEnd;
@@ -182,11 +196,11 @@ public static class UserAccess
     }
 
     /// <summary>1 iff [ptr, ptr+len) lies inside ONE user window (len >= 1).</summary>
-    public static int IsUserRange(int ptr, int len)
+    public static int IsUserRange(long ptr, int len)
     {
         if (len <= 0)
             return 0;
-        int end = UserWindowEnd(ptr);
+        long end = UserWindowEnd(ptr);
         if (end == 0)
             return 0;
         if (len > end - ptr)
@@ -202,10 +216,10 @@ public static class UserAccess
     // inside the uaccess routines is the user's (EFAULT) only if CR2 lies in
     // it - a fault on the KERNEL operand stays a kernel bug (panic) even when
     // that address happens to fall inside a user window.
-    private static int uaLo;
-    private static int uaHi;
+    private static long uaLo;
+    private static long uaHi;
 
-    public static void BeginUaccess(int userPtr, int len)
+    public static void BeginUaccess(long userPtr, int len)
     {
         uaLo = userPtr;
         uaHi = userPtr + len;
@@ -218,7 +232,7 @@ public static class UserAccess
     }
 
     /// <summary>1 iff cr2 is in the user operand of the copy in progress.</summary>
-    public static int IsUaccessUserFault(int cr2)
+    public static int IsUaccessUserFault(long cr2)
     {
         if (uaHi > uaLo && cr2 >= uaLo && cr2 < uaHi)
             return 1;
@@ -299,7 +313,7 @@ public static class UserAccess
     /// such a pointer - only the few kernel consumers of a path argument
     /// (exec, forwarding to the VFS server) check for it and read it as
     /// kernel memory.</summary>
-    public static int IsKernelPathArg(int ptr)
+    public static int IsKernelPathArg(long ptr)
     {
         long p = (long)ptr;
         if (pathLive0 != 0 && p == pathArg0)

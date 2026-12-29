@@ -115,8 +115,8 @@ public static partial class Process
     private static long SigAltStack(int pid, long ssL, long oldL)
     {
         LalSigEnsure();
-        int ssp = Ptr(ssL);
-        int op = Ptr(oldL);
+        long ssp = Ptr(ssL);
+        long op = Ptr(oldL);
         if ((ssL != 0 && ssp < 0) || (oldL != 0 && op < 0))
             return Err(Capability.EFAULT);
         long ursp = Memory.ReadU64(ContextAddr(pid) + CTX_RSP);
@@ -196,7 +196,7 @@ public static partial class Process
 
     // Build sig's Linux rt_sigframe and redirect pid into handler. 1 = done,
     // 0 = the stack cannot hold it (the caller kills with SIGSEGV, as Linux).
-    private static int PushFrameLal(int pid, int sig, int handler)
+    private static int PushFrameLal(int pid, int sig, long handler)
     {
         long s = SigScratch();
         if (s == 0)
@@ -225,8 +225,8 @@ public static partial class Process
         }
         long fpAt = (sp - FPU_AREA) & ~63L;
         long frame = ((fpAt - RT_SIZE) & ~15L) - 8;
-        if (frame <= 0 || fpAt + FPU_AREA > 0x7FFFFFFFL)
-            return 0;
+        if (frame <= 0 || fpAt + FPU_AREA > AddressSpace.HighEnd)
+            return 0;                             // a stack anywhere in the user windows (step 4.8)
 
         int oldMask = Signal.GetBlocked(pid);
         if (Signal.IsSuspended(pid) != 0)
@@ -267,9 +267,9 @@ public static partial class Process
         Memory.WriteU32(si + 24, Signal.GetInfoStatus(pid, sig));  // si_status (SIGCHLD)
 
         FpuSync(pid);
-        if (UserCopy.CopyToUser((int)fpAt, FpuArea(pid), FPU_AREA) != UserCopy.OK)
+        if (UserCopy.CopyToUser(fpAt, FpuArea(pid), FPU_AREA) != UserCopy.OK)
             return 0;
-        if (UserCopy.CopyToUser((int)frame, s, RT_SIZE) != UserCopy.OK)
+        if (UserCopy.CopyToUser(frame, s, RT_SIZE) != UserCopy.OK)
             return 0;
 
         // while it runs: the current mask (in sigsuspend: its temporary one)
@@ -281,7 +281,7 @@ public static partial class Process
         if ((flags & Signal.SA_RESETHAND) != 0)
             Signal.SetAction(pid, sig, Signal.SIG_DFL, 0, 0);
 
-        SetContextForSignal(pid, handler, (int)frame, sig);
+        SetContextForSignal(pid, handler, frame, sig);
         Memory.WriteU64(ctx + M12.Abi.ProcessContext.CTX_RDI, sig);
         Memory.WriteU64(ctx + M12.Abi.ProcessContext.CTX_RSI, frame + RT_INFO);
         Memory.WriteU64(ctx + M12.Abi.ProcessContext.CTX_RDX, frame + RT_UC);
@@ -301,18 +301,21 @@ public static partial class Process
         long s = SigScratch();
         long ctx = ContextAddr(pid);
         long ucp = (long)Memory.ReadU64(ctx + CTX_RSP);
-        if (s == 0 || ucp <= 0 || ucp > 0x7FFFFFFFL || UserCopy.CopyFromUser(s, (int)ucp, 304) != UserCopy.OK)
+        // the frame, the RIP and RSP it restores and its FPU state anywhere in
+        // the user windows (step 4.8: UserWindowEnd decides; they were bounded
+        // by 2 GB / 1 GB)
+        if (s == 0 || ucp <= 0 || ucp >= AddressSpace.HighEnd || UserCopy.CopyFromUser(s, ucp, 304) != UserCopy.OK)
             return BadFrame();
         long mc = s + UC_MCTX;
         long rip = Memory.ReadU64(mc + 16 * 8);
         long ursp = Memory.ReadU64(mc + 15 * 8);
-        if (rip <= 0 || rip >= UserAccess.UserPtrMax || UserAccess.UserWindowEnd((int)rip) == 0)
+        if (rip <= 0 || UserAccess.UserWindowEnd(rip) == 0)
             return BadFrame();
-        if (ursp <= 0 || ursp > UserAccess.UserPtrMax || UserAccess.UserWindowEnd((int)ursp - 1) == 0)
+        if (ursp <= 0 || UserAccess.UserWindowEnd(ursp - 1) == 0)
             return BadFrame();
         long fp = Memory.ReadU64(mc + SC_FPSTATE);
         long fs = s + 1024;
-        if (fp != 0 && (fp < 0 || fp > 0x7FFFFFFFL || (fp & 15) != 0 || UserCopy.CopyFromUser(fs, (int)fp, FPU_AREA) != UserCopy.OK))
+        if (fp != 0 && (fp < 0 || fp >= AddressSpace.HighEnd || (fp & 15) != 0 || UserCopy.CopyFromUser(fs, fp, FPU_AREA) != UserCopy.OK))
             return BadFrame();
         int i = 0;
         while (i < 18)
@@ -382,7 +385,7 @@ public static partial class Process
 
     /// <summary>sysinfo: memory in bytes (mem_unit 1), uptime in s, the
     /// number of processes - real numbers, no swap, no load average.</summary>
-    private static long SysInfo(int p)
+    private static long SysInfo(long p)
     {
         KernelStacks.FreeAllReleased();          // a just-exited thread's stack (and those waiting): free memory is exact
         if (p < 0 || UserAccess.IsValidUserBufferForWrite(p, 112) == 0)

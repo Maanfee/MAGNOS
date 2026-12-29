@@ -21,7 +21,7 @@ does not run on a single-core computer. It boots on UEFI firmware only, with its
 
 | Area | What Magnos provides |
 |---|---|
-| CPU | x86-64 long mode; SMP - processes run on every CPU at once (big kernel lock, per-CPU run queues with work stealing, reschedule IPIs) |
+| CPU | x64 long mode; SMP - processes run on every CPU at once (big kernel lock, per-CPU run queues with work stealing, reschedule IPIs) |
 | Interrupts and time | x2APIC + I/O APIC; message-signaled interrupts (MSI, MSI-X): a vector of its own for each device and queue, spread over the CPUs; a TSC-deadline timer on every CPU; one clock (the TSC, calibrated against the ACPI PM timer); the 8259 PIC and the PIT are gone |
 | Memory | 4-level paging, a private address space per process, copy-on-write, private and shared `mmap`, a page cache with write-back, TLB shootdown across CPUs |
 | Processes and threads | `fork`, `vfork`, `posix_spawn`, `execve`, POSIX threads (clone, futex, TLS), Linux-ABI signals, job control, Pids independent of slots, up to 1024 processes and threads |
@@ -31,13 +31,13 @@ does not run on a single-core computer. It boots on UEFI firmware only, with its
 | Network | Linux sockets for programs (TCP, UDP, blocking and non-blocking, poll/select, getaddrinfo + DNS) over an e1000 driver and lwIP in the netd service: DHCP, ARP, IPv4, ICMP, UDP, TCP, loopback |
 | Devices | PCI Express configuration space by ECAM; a user-space PCI manager; user drivers with controlled access to BARs, DMA and IRQs: USB (Bulk-Only, several disks, hubs: Magnos boots from the USB volume its EFI loader started from - the root volume), AHCI (SATA) and NVMe disks (secondary volumes, /SATA and /NVME), a USB keyboard on xHCI, e1000 network cards |
 | Security | capabilities (`CAP_SYS_ADMIN`, `CAP_SYS_RAWIO`, ...), CR0.WP, W^X, process memory isolation |
-| Compiler | M12AOT: C# to x86-64 assembly - object model, generics, exceptions, iterators, floating point, SSA optimizer, a mark-and-sweep GC with precise heap scanning and stack frames |
+| Compiler | M12AOT: C# to x64 assembly - object model, generics, exceptions, iterators, floating point, SSA optimizer, a mark-and-sweep GC with precise heap scanning and stack frames |
 | Tests | Run `test all` in the Magnos shell to execute the integrated test suite. Each test runs in an isolated process, covering core system functionality, Bash, GCC on Magnos, SMP, stress testing, and system contracts.
 ## Architecture at a glance
 
 - **Kernel** (`os/M12.Kernel`): long mode, paging with a private address space per process, preemptive MLFQ scheduling on every CPU, processes and threads, fork/vfork/execve, POSIX signals and job control, IPC (mailboxes, ports, shared memory), capabilities, an ELF loader (static, PIE and dynamic programs), a page cache for `MAP_SHARED` file mappings, two syscall personalities (native `int 0x80`, Linux `syscall`).
 - **User-space servers** (`os/M12.User`): the file system lives outside the kernel - VFS (`/SRV/VFS.ELF`), FAT32 with a journal, a block layer, RamFS, the AHCI (SATA), NVMe and USB disk servers and drivers - talking over RPC on shared memory. Terminals (TTY/PTY), pipes and device nodes are VFS backends. The USB keyboard (xHCI) and framebuffer drivers and the network service are user processes too.
-- **Compiler** (`compiler/AOT`): CIL -> verifier -> CFG -> typed node IR -> SSA optimizer -> lowering -> x64 NASM, with an object model (descriptors, casts, boxing, delegates), real exceptions, generics, iterators, floating point and a mark-and-sweep GC that scans heap blocks and stack frames precisely.
+- **Compiler** (`compiler/M12.AOT`): CIL -> verifier -> CFG -> typed node IR -> SSA optimizer -> lowering -> x64 NASM, with an object model (descriptors, casts, boxing, delegates), real exceptions, generics, iterators, floating point and a mark-and-sweep GC that scans heap blocks and stack frames precisely.
 - **Toolchain** (`toolchain/gnu`): patches and build scripts for binutils, GCC, glibc, coreutils and the other GNU packages on Magnos.
 
 ## Tests

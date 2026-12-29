@@ -1,8 +1,3 @@
-    # Servers live in SRV/, hardware drivers in DRV/ - DEV/ keeps only
-    # device nodes (TTY*, PTMX, null, zero, full - all served by the VFS)
-    for old in VFS ATA BLOCK FAT32 RAMFS VGA KEYBOARD INPUT; do
-        mdel -i "$IMG" ::DEV/$old.ELF 2>/dev/null || true
-    done
 #!/bin/bash
 # M12 OS build — cut hybrid: kernel without gen_user_all; user.elf as boot module 0 (MAGNOS.CFG)
 set -e
@@ -35,7 +30,8 @@ source_list() {
       done
       if [ -d toolchain ]; then find ./toolchain -maxdepth 1 -type f; fi   # C programs + m12-cc
       if [ -d toolchain/net ]; then find ./toolchain/net -type f; fi       # netd + its lwIP port (arch/)
-      if [ -d efiloader ]; then find ./efiloader -maxdepth 1 -type f -name '*.c'; fi   # the EFI loader (BOOTX64.EFI)
+      if [ -d gc ]; then find ./gc -maxdepth 1 -type f -name '*.asm'; fi       # the garbage collector library (lib/M12.GC/X64)
+      if [ -d boot ]; then find ./boot -maxdepth 1 -type f -name '*.asm'; fi   # the EFI loader (BOOTX64.EFI): M12AOT output
       true ) | LC_ALL=C sort
 }
 source_digest() { ( cd "$SRC_DIR" && source_list | xargs -r sha256sum ); }
@@ -60,9 +56,21 @@ on_exit() {
 if [ -f "$B/disk.img" ] && [ ! -f "$SRC_DIR/disk.img" ]; then mv "$B/disk.img" "$SRC_DIR/disk.img"; fi
 SRC_BEFORE=$(source_digest)
 trap on_exit EXIT
+# M12_IMAGE_ONLY=1: only the image, from what M12_SKIP_IMAGE=1 linked in the build
+# directory from these very sources (the harness: Check-Deterministic.ps1 has just
+# built them - it was a second whole build, a minute; docs/MasterRoadmap.md 0.1.5).
+# The stamp is written when everything is linked, and names the sources: a build
+# that failed, or one of other sources, makes no image.
+LINKED="$B/.linked"
+source_stamp() { echo "$SRC_BEFORE" | sha256sum | cut -d' ' -f1; }
+if [ "${M12_IMAGE_ONLY:-0}" = 1 ]; then
+    [ "$(cat "$LINKED" 2>/dev/null)" = "$(source_stamp)" ] \
+        || { echo "Error: M12_IMAGE_ONLY=1, but $B was not linked from these sources (run build.sh with M12_SKIP_IMAGE=1 first)"; exit 1; }
+    cd "$B"
+else        # ---- everything up to the image (not indented: its here-documents) ----
 rm -rf "$B"
 mkdir -p "$B"
-( cd "$SRC_DIR" && source_list | grep -E '\.(asm|inc)$|^\./linker\.ld$|^\./toolchain/|^\./efiloader/' | tar -cf - -T - ) | tar -C "$B" -xf -
+( cd "$SRC_DIR" && source_list | grep -E '\.(asm|inc)$|^\./linker\.ld$|^\./toolchain/' | tar -cf - -T - ) | tar -C "$B" -xf -
 cd "$B"
 echo "    staged $(find . -type f | wc -l) source files -> $B (sources are read-only)"
 
@@ -89,7 +97,7 @@ echo "[3/4] Assembling kernel files ..."
 # Every kernel asm is used exactly as staged: nothing here rewrites, stubs or
 # generates one (Boot/multiboot_ptr.asm is the one home of
 # m12_Multiboot_GetInfoPtr).
-KERNEL_ASMS="init.asm runtime.asm idt.asm isr.asm irq.asm x64.asm memory.asm syscall.asm gdt.asm process.asm multiboot_ptr.asm ApTrampoline.asm"
+KERNEL_ASMS="init.asm runtime.asm idt.asm isr.asm irq.asm x64.asm syscall.asm gdt.asm process.asm multiboot_ptr.asm ApTrampoline.asm"
 # NOTE: user_sys.asm is NOT in kernel link (cut hybrid)
 missing=""
 for f in $KERNEL_ASMS; do
@@ -104,22 +112,37 @@ for f in $KERNEL_ASMS; do
     nasm -f elf64 "$f" -o "$(basename "$f" .asm).o"
 done
 
-echo "    + assembling AOT-generated..."
-generated_count=0
-for f in m12_*.asm; do
-    [ -e "$f" ] || continue
-    echo "    + $f"
-    nasm -f elf64 "$f" -o "gen_$(basename "$f" .asm).o"
-    generated_count=$((generated_count+1))
+# The garbage collector (lib/M12.GC/X64, staged in gc/): one object for the
+# kernel (linked below like every top-level *.o) and for the programs (in
+# each archive). M12AOT emits only each unit's data (m12_gc_roots_<unit>.asm, m12_gc_layouts_<unit>.asm); a
+# unit that still brought its own collector would be a second copy.
+[ -f gc/gc_core.asm ] || { echo "Error: gc/gc_core.asm missing (lib/M12.GC/X64)"; exit 1; }
+GC_O=""
+for f in gc/*.asm; do
+    o=$(basename "$f" .asm).o
+    ( cd gc && nasm -f elf64 -I../ "$(basename "$f")" -o "../$o" ) || { echo "Error: $f did not assemble"; exit 1; }
+    GC_O="$GC_O $o"
 done
-if [ -d user ]; then
-    for f in user/m12_*.asm; do
-        [ -e "$f" ] || continue
-        echo "    + $f"
-        nasm -f elf64 "$f" -o "gen_user_$(basename "$f" .asm).o"
-        generated_count=$((generated_count+1))
-    done
-fi
+for f in m12_gc_*.asm user/m12_gc_*.asm user_o0/m12_gc_*.asm; do
+    [ -e "$f" ] || continue
+    ! grep -q "^m12_gc_mark:" "$f" || { echo "Error: $f defines the collector itself - it is gc/gc_core.asm (files of an older build left in bin/asm: Bootstrapper, Delete Bin, then Compile again)"; exit 1; }
+done
+
+echo "    + assembling AOT-generated..."
+# In parallel (~22000 files a unit):
+# each file is its own object, so the objects are the same in any order; one
+# that fails stops the build (xargs passes the status on).
+assemble_all() {   # PREFIX of the objects, the files' names on stdin
+    xargs -r -P "$(nproc 2>/dev/null || echo 4)" -n 32 sh -c 'p=$1; shift
+        for f; do o=${f##*/}; nasm -f elf64 "$f" -o "$p${o%.asm}.o" || { echo "Error: $f did not assemble" >&2; exit 255; }; done' _ "$1"
+}
+KERNEL_GEN=$(find . -maxdepth 1 -name 'm12_*.asm' -printf '%f\n' | LC_ALL=C sort)
+USER_GEN=""
+[ ! -d user ] || USER_GEN=$(find user -maxdepth 1 -name 'm12_*.asm' | LC_ALL=C sort)
+echo "$KERNEL_GEN" | assemble_all gen_
+echo "$USER_GEN" | assemble_all gen_user_
+generated_count=$(printf '%s\n%s\n' "$KERNEL_GEN" "$USER_GEN" | grep -c .)
+echo "    + $generated_count files"
 [ "$generated_count" -gt 0 ] || { echo "Error: no m12_*.asm"; exit 1; }
 [ -f gen_m12_Kernel_Init.o ] || { echo "Error: missing Kernel_Init"; exit 1; }
 [ -f gen_user_m12_Shell_Main.o ] || { echo "Error: missing Shell_Main"; exit 1; }
@@ -142,28 +165,71 @@ echo "[3b/4] Linking separate userland ELFs..."
 # instead of a fixed cost paid by every user ELF: a program whose entry point
 # never transitively calls `new` never pulls m12_rt_alloc's object out of the
 # archive at all, so it pays zero .bss for the GC heap.
-[ -f user_sys.asm ] || { echo "Error: user_sys.asm missing"; exit 1; }
-[ -f user_gc_runtime.asm ] || { echo "Error: user_gc_runtime.asm missing"; exit 1; }
-nasm -f elf64 user_sys.asm -o user_sys.o
-nasm -f elf64 user_gc_runtime.asm -o user_gc_runtime.o
+# The user programs' own runtime (os/M12.User/Runtime, staged in
+# user/): user_sys.asm (system call
+# stubs, the m12_rt_* routines a program needs) and user_gc_runtime.asm (the
+# heap and collector glue). Assembled from inside user/ so that their file
+# symbol stays "user_sys.asm" (the objects - and every ELF - as before); the
+# objects stay at the top level, where link_user_program takes them (the
+# kernel link skips them, below).
+[ -f user/user_sys.asm ] || { echo "Error: user/user_sys.asm missing (os/M12.User/Runtime)"; exit 1; }
+[ -f user/user_gc_runtime.asm ] || { echo "Error: user/user_gc_runtime.asm missing (os/M12.User/Runtime)"; exit 1; }
+( cd user && nasm -f elf64 -I../ user_sys.asm -o ../user_sys.o ) || { echo "Error: user_sys.asm did not assemble"; exit 1; }
+( cd user && nasm -f elf64 -I../ user_gc_runtime.asm -o ../user_gc_runtime.o ) || { echo "Error: user_gc_runtime.asm did not assemble"; exit 1; }
 
-rm -f libuser_all.a
-USER_OBJS=$(ls gen_user_*.o 2>/dev/null | grep -v '^gen_user_all\.o$')
-ar rcs libuser_all.a user_gc_runtime.o $USER_OBJS
+# make_lib LIB OBJECT...: a library in parts of 3000 objects, made at once - ar
+# takes quadratic time in the number of members (26000: 40 s, 3000: 0.6 s). LIB
+# itself is a linker script that names the parts.
+make_lib() {
+  local lib="$1" stem="${1%.a}" p parts=""
+  shift
+  rm -f "$lib" "$stem".part.*
+  printf '%s\n' "$@" | split -l 3000 -a 3 -d - "$stem.part."
+  for p in "$stem".part.???; do ( ar qcs "$p.a" "@$p" ) & done
+  wait
+  for p in "$stem".part.???; do
+    [ -f "$p.a" ] || { echo "Error: $p.a was not made"; exit 1; }
+    parts="$parts $p.a"
+  done
+  echo "GROUP($parts )" > "$lib"
+}
+# printf is the shell's own: 29000 names are more than a command line may hold (2 MB)
+USER_OBJS=$(printf '%s\n' gen_user_*.o | grep -v '^gen_user_all\.o$')
+make_lib libuser_all.a user_gc_runtime.o $GC_O $USER_OBJS
 # the VFS server: the same runtime with an 8MB first heap piece (its fd rows, open file
 # descriptions, inodes and pipes grow on demand - docs/EN/VFSContract.md)
-nasm -f elf64 -DHEAP_SIZE_BYTES=8388608 user_gc_runtime.asm -o user_gc_runtime_vfs.o
-rm -f libuser_vfs.a
-ar rcs libuser_vfs.a user_gc_runtime_vfs.o $USER_OBJS
+( cd user && nasm -f elf64 -I../ -DHEAP_SIZE_BYTES=8388608 user_gc_runtime.asm -o ../user_gc_runtime_vfs.o ) || { echo "Error: user_gc_runtime.asm (VFS) did not assemble"; exit 1; }
+make_lib libuser_vfs.a user_gc_runtime_vfs.o $GC_O $USER_OBJS
 
+# link_user_program starts a link (LINK_JOBS at a time: each reads the whole
+# archive, one after another took minutes) and link_wait ends the build unless
+# every one finished: a program that did not leaves no .linked file.
+LINK_JOBS=$(( $(nproc 2>/dev/null || echo 4) / 2 )); [ "$LINK_JOBS" -ge 1 ] || LINK_JOBS=1
+LINKS=""
 link_user_program() {
+  while [ "$(jobs -rp | wc -l)" -ge "$LINK_JOBS" ]; do sleep 0.05; done
+  rm -f "$1" "$1.linked"
+  LINKS="$LINKS $1"
+  ( set -e; link_program "$@"; : > "$1.linked" ) &
+}
+link_wait() {
+  wait
+  local e bad=0
+  for e in $LINKS; do
+    [ -f "$e.linked" ] || { echo "Error: $e was not linked"; bad=1; }
+    rm -f "$e.linked"
+  done
+  LINKS=""
+  [ "$bad" = 0 ] || exit 1
+}
+link_program() {
   local out="$1" entry="$2" ldscript="$3" lib="${4:-libuser_all.a}"
   # -u "$entry": ENTRY() in the linker script already names this symbol, but
   # -u makes it explicit to ld as a starting undefined reference - the thing
   # that actually triggers archive-member extraction, rather than relying on
   # ENTRY() alone to do it. --start-group/--end-group: lets ld repeatedly
-  # rescan the archive, needed because user_gc_runtime.o and the AOT-generated
-  # m12_gc_<unitTag>.o (when present) depend on each other's symbols
+  # rescan the archive, needed because user_gc_runtime.o and the collector
+  # (gc_core.o) depend on each other's symbols
   # (m12_rt_alloc calls m12_gc_collect; the GC file needs m12_heap_base/
   # m12_rt_stack_top back) - a single left-to-right pass wouldn't resolve a
   # cycle like that.
@@ -173,7 +239,28 @@ link_user_program() {
   # image page ever mapped NX came back as a non-canonical "address" and
   # LoadElfIntoAs's copy pass #GP'd on it. Fixed via Paging.PhysMask. -n
   # is kept anyway - W^X doesn't need it removed (see make_ld below).
-  ld -n -T "$ldscript" -u "$entry" -o "$out" user_sys.o --start-group "$lib" --end-group
+  # --gc-sections is for the string literals (one object with a section each:
+  # .rodata.m12_str_*, the UTF-8 copies .rodata.m12_u8_*) and the runtime's
+  # routines (.text.<routine>): a program keeps those it names. make_ld KEEPs
+  # every other section.
+  ld -n --gc-sections -T "$ldscript" -u "$entry" -o "$out" user_sys.o --start-group "$lib" --end-group
+  # Reflection (C# roadmap 2.7, compiler/M12.AOT/Common/Metadata/ReflectionTables.cs): a descriptor
+  # points at its type's reflection table WEAKLY, so a program links the
+  # tables only if it uses reflection (M12.CoreLib's ReflectionRuntime).
+  # Such a program is linked again with -u for the table of every
+  # descriptor it has, until no new one comes in (a table names its
+  # members' code and types, which bring more descriptors).
+  if nm "$out" | grep -q '_ReflectionRuntime_'; then
+    local tables prev="" cur
+    tables=$(nm -A "${lib%.a}".part.???.a 2>/dev/null | awk '$2 ~ /^[DR]$/ && $3 ~ /__refl$/ {print $3}' | sort -u)
+    while :; do
+      cur=$(nm "$out" | awk '$2 ~ /^[DR]$/ && $3 ~ /^m12_(vtable|type)_/ && $3 !~ /__refl$/ {print $3 "__refl"}' | sort -u | comm -12 - <(echo "$tables"))
+      [ "$cur" = "$prev" ] && break
+      prev="$cur"
+      # shellcheck disable=SC2046
+      ld -n --gc-sections -T "$ldscript" -u "$entry" $(printf -- '-u %s ' $cur) -o "$out" user_sys.o --start-group "$lib" --end-group
+    done
+  fi
   # ld only WARNS when the entry symbol is missing ("cannot find entry
   # symbol; defaulting to ...") and still writes an ELF that would jump
   # into whatever code happens to come first. A missing entry point means
@@ -191,11 +278,15 @@ link_user_program() {
 # doesn't depend on (it copies p_offset -> p_vaddr as independent bases).
 # The explicit ALIGN(0x1000) below still page-aligns the VADDRs regardless.
 # FLAGS: PF_X=1, PF_W=2, PF_R=4.
+# The image starts in user_sys.asm's m12_user_start, which calls the program's
+# Main ($entry, m12_user_main here) - docs/Threads.md. m12_tls: the
+# [ThreadStatic] fields, the main thread's copy; every other thread has its own.
 make_ld() {
   local file="$1" entry="$2"
   cat > "$file" <<EOF
 OUTPUT_FORMAT(elf64-x86-64)
-ENTRY($entry)
+ENTRY(m12_user_start)
+m12_user_main = $entry;
 PHDRS
 {
     text   PT_LOAD FLAGS(5);
@@ -207,13 +298,15 @@ SECTIONS
     . = $USER_IMAGE_BASE;
     . = ALIGN(0x1000);
     PROVIDE(_user_start = .);
-    .text   : { *(.text .text.*) } :text
+    .text   : { KEEP(*(.text)) *(.text.*) } :text   /* .text.*: a runtime routine each (compiler Runtime/RuntimeText.cs) */
     . = ALIGN(0x1000);
-    .rodata : { *(.rodata .rodata.*) . = ALIGN(8); m12_gc_frames_start = .; KEEP(*(m12_frames)) m12_gc_frames_end = .; } :rodata   /* m12_frames: the GC's frame table (docs/EN/GC.md §15) */
+    .rodata : { KEEP(*(.rodata)) *(.rodata.*) . = ALIGN(8); m12_refl_index_start = .; KEEP(*(m12_refl_index)) m12_refl_index_end = .; m12_gc_frames_start = .; KEEP(*(m12_frames)) m12_gc_frames_end = .; } :rodata   /* m12_frames: the GC's frame table (docs/EN/GC.md §15) */
     . = ALIGN(0x1000);
+    .gcdata : { KEEP(*(.gcdata)) } :data   /* the collector's own pointers into the heap: before the data it scans for roots */
+    . = ALIGN(16);
     PROVIDE(_user_data_start = .);
-    .data   : { *(.data .data.*) } :data
-    .bss    : { *(.bss .bss.*) *(COMMON) } :data
+    .data   : { KEEP(*(.data)) . = ALIGN(8); m12_types_start = .; KEEP(*(.data.m12_types)) . = ALIGN(8); m12_arrtypes_start = .; KEEP(*(.data.m12_arrtypes)) m12_arrtypes_end = .; m12_types_end = .; } :data   /* the array types the program names (compiler ObjectModel.EmitArrayTypes) */
+    .bss    : { . = ALIGN(16); m12_tls_start = .; KEEP(*(m12_tls)) . = ALIGN(16); m12_tls_end = .; KEEP(*(.bss .bss.*)) *(COMMON) } :data
     . = ALIGN(0x1000);
     PROVIDE(_user_end = .);
 }
@@ -221,9 +314,8 @@ EOF
 }
 # True multi-ELF rootfs programs (POSIX-like /bin/* as BIN/*.ELF on FAT)
 make_ld user.ld m12_Init_Main
-# Device drivers (DRV/*.ELF): the screen (DRV/FB.ELF; DRV/VGA.ELF until
-# 2026-12-10) and the keyboard are separate user programs (they replaced the
-# combined console.elf).
+# Device drivers (DRV/*.ELF): the screen (DRV/FB.ELF)
+# and the keyboard are separate user programs.
 make_ld fb.ld m12_Framebuffer_Main
 make_ld keyboard.ld m12_Keyboard_Main
 make_ld xhci.ld m12_xHCI_Main
@@ -246,10 +338,9 @@ make_ld ahci.ld m12_AHCIDriver_Main
 make_ld nvmesrv.ld m12_NVMeServer_Main
 make_ld nvme.ld m12_NVMeDriver_Main
 # the USB disk's server: SRV/USBDISK.ELF (the same disk server code), boot module
-# 9 (SVC_USB_DISK); its driver is DRV/XHCI.ELF, boot module 10 (SVC_USB; since
-# 2026-12-06 - before, Init started it from the volume and it claimed the id)
+# 9 (SVC_USB_DISK); its driver is DRV/XHCI.ELF, boot module 10 (SVC_USB)
 make_ld usbdisk.ld m12_UsbDiskServer_Main
-# the secondary volumes (2026-12-06; the root volume is on the USB disk): a block
+# the secondary volumes (the root volume is on the USB disk): a block
 # layer + FAT32 server pair each (the same code as SRV/BLOCK.ELF / SRV/FAT32.ELF,
 # Servers/VolumeServers.cs) - the AHCI disks' (/SATA, boot modules 11 + 12:
 # SVC_SATA_BLOCK, SVC_SATA_FAT) and the NVMe disk's (/NVME, 13 + 14)
@@ -264,7 +355,7 @@ make_ld echo.ld m12_Echo_Main
 make_ld info.ld m12_Info_Main
 make_ld test.ld m12_Test_Main
 make_ld ctest.ld m12_CompilerTestMain_Main
-make_ld pipecat.ld m12_PipeCat_Main
+make_ld threadt.ld m12_ThreadProgram_Main
 make_ld cat.ld m12_Cat_Main
 make_ld ls.ld m12_Ls_Main
 make_ld mkdir.ld m12_Mkdir_Main
@@ -297,6 +388,8 @@ link_user_program test.elf m12_Test_Main test.ld
 # Layer 2 of the compiler tests: linking the shared suites (compiler/CompilerTests.Host)
 # into their own ELF must succeed. Layer 3 runs it: `test compiler`.
 link_user_program ctest.elf m12_CompilerTestMain_Main ctest.ld
+# C# threads: the collector with several, how a program ends (`test threads`)
+link_user_program threadt.elf m12_ThreadProgram_Main threadt.ld
 # Optimizer ON/OFF equivalence: the same user DLL compiled with -O0
 # (asm/user_o0 - see Check-Deterministic.ps1 / the launcher) linked into
 # ctest0.elf. `test opt` in M12 runs it next to ctest.elf (-O1) and
@@ -305,19 +398,22 @@ link_user_program ctest.elf m12_CompilerTestMain_Main ctest.ld
 # linked (archive extraction, as above).
 if [ -d user_o0 ]; then
     echo "    + assembling user_o0 (-O0) for ctest0.elf ..."
-    rm -f gen_o0_*.o libuser_o0.a
-    ls user_o0/m12_*.asm | xargs -P "$(nproc 2>/dev/null || echo 4)" -I{} \
-        sh -c 'nasm -f elf64 "$1" -o "gen_o0_$(basename "$1" .asm).o"' _ {}
-    ar rcs libuser_o0.a user_gc_runtime.o $(ls gen_o0_*.o)
-    ld -n -T ctest.ld -u m12_CompilerTestMain_Main -o ctest0.elf user_sys.o --start-group libuser_o0.a --end-group
+    rm -f gen_o0_*.o
+    printf '%s\n' user_o0/m12_*.asm | xargs -P "$(nproc 2>/dev/null || echo 4)" -n 32 \
+        sh -c 'for f; do b=${f##*/}; nasm -f elf64 "$f" -o "gen_o0_${b%.asm}.o" || exit 1; done' _
+    make_lib libuser_o0.a user_gc_runtime.o $GC_O gen_o0_*.o
+    link_user_program ctest0.elf m12_CompilerTestMain_Main ctest.ld libuser_o0.a
+    link_wait
     echo "    /bin/ctest0   <- ctest0.elf ($(wc -c < ctest0.elf) bytes) [same suites, optimizer off: -O0]"
+else
+    echo "    (no user_o0: BIN/CTEST0.ELF not built; test opt = SKIP)"
 fi
-link_user_program pipecat.elf m12_PipeCat_Main pipecat.ld
 link_user_program cat.elf m12_Cat_Main cat.ld
 link_user_program ls.elf m12_Ls_Main ls.ld
 link_user_program mkdir.elf m12_Mkdir_Main mkdir.ld
 link_user_program rm.elf m12_Rm_Main rm.ld
 link_user_program cp.elf m12_Cp_Main cp.ld
+link_wait
 # LALT.ELF: the LAL's own test (os/M12.User/Lal, NASM, no C
 # runtime) - linked the way a C program is: GNU ld's default layout at the
 # user image base, headers inside the first PT_LOAD (AT_PHDR), entry _start.
@@ -437,8 +533,9 @@ if [ -f cgnu.elf ] && [ -x "$M12_GNU/native.gcc/usr/bin/gcc" ] && [ -x "$M12_GNU
     cp -r "$M12_GNU/native.gcc/usr/lib/gcc/$GNU_T/$GNU_V/include" "$M12_GNU/native.gcc/usr/lib/gcc/$GNU_T/$GNU_V/include-fixed" \
         $C/lib/gcc/$GNU_T/$GNU_V/
     # libgcc and GCC's startup files: the cross build's (same GCC, same configuration)
+    # (strip -D: no build time in the .a files, two builds are identical)
     for f in crtbegin.o crtbeginS.o crtbeginT.o crtend.o crtendS.o libgcc.a libgcc_eh.a; do
-        "$S" --strip-debug -o $C/lib/gcc/$GNU_T/$GNU_V/$f "$M12_GNU/tools/lib/gcc/$GNU_T/$GNU_V/$f"
+        "$S" -D --strip-debug -o $C/lib/gcc/$GNU_T/$GNU_V/$f "$M12_GNU/tools/lib/gcc/$GNU_T/$GNU_V/$f"
     done
     # libgcc_s for linking (the .so.1 itself is in /lib64, see gnu/lib64)
     "$S" --strip-debug -o $C/lib/libgcc_s.so "$(readlink -f "$M12_GNU/tools/$GNU_T/lib64/libgcc_s.so.1")"
@@ -446,7 +543,7 @@ if [ -f cgnu.elf ] && [ -x "$M12_GNU/native.gcc/usr/bin/gcc" ] && [ -x "$M12_GNU
         src=$(readlink -f "$M12_GNU/sysroot/usr/lib/$f")
         [ -f "$src" ] || { echo "Error: $f is not in $M12_GNU/sysroot/usr/lib"; exit 1; }
         case "$f" in
-            *.a|*.o) "$S" --strip-debug -o $C/lib/$f "$src" 2>/dev/null || cp "$src" $C/lib/$f ;;
+            *.a|*.o) "$S" -D --strip-debug -o $C/lib/$f "$src" 2>/dev/null || cp "$src" $C/lib/$f ;;
             *) cp "$src" $C/lib/$f ;;   # libc.so / libm.so / libmvec.so: linker scripts
         esac
     done
@@ -526,47 +623,56 @@ echo "    /bin/echo     <- echo.elf ($(wc -c < echo.elf) bytes)"
 echo "    /bin/info     <- info.elf ($(wc -c < info.elf) bytes)"
 echo "    /bin/test     <- test.elf ($(wc -c < test.elf) bytes) [all userland tests + their helper child]"
 echo "    /bin/ctest    <- ctest.elf ($(wc -c < ctest.elf) bytes) [compiler-correctness suites, layer 3]"
-echo "    /bin/pipecat  <- pipecat.elf ($(wc -c < pipecat.elf) bytes) [shell '|' reader]"
+echo "    /bin/threadt  <- threadt.elf ($(wc -c < threadt.elf) bytes) [test threads]"
 echo "    /bin/cat     <- cat.elf ($(wc -c < cat.elf) bytes)"
 echo "    /bin/ls      <- ls.elf ($(wc -c < ls.elf) bytes)"
 echo "    /bin/mkdir  <- mkdir.elf ($(wc -c < mkdir.elf) bytes)"
 echo "    /bin/rm     <- rm.elf ($(wc -c < rm.elf) bytes)"
 echo "    /bin/cp     <- cp.elf ($(wc -c < cp.elf) bytes)"
 
-# Phase2: no kernel_entries.asm — programs loaded by path/ELF e_entry only
-
 echo "[4/4] Linking kernel (NO gen_user_all — cut hybrid)..."
 KERNEL_O=""
 for f in *.o; do
     [ -e "$f" ] || continue
     case "$f" in
-        gen_user_*.o|gen_o0_*.o|user_sys.o|gen_user_all.o|user_gc_runtime.o|user_gc_runtime_vfs.o) continue ;;   # gen_o0_*: -O0 user code for ctest0
+        gen_user_*.o|gen_o0_*.o|user_sys.o|gen_user_all.o|user_gc_runtime.o|user_gc_runtime_vfs.o|user_gc_runtime_low.o) continue ;;   # gen_o0_*: -O0 user code for ctest0
         *) KERNEL_O="$KERNEL_O $f" ;;
     esac
 done
-# ensure kernel_entries.o included
-echo "    kernel objs include kernel_entries.o"
 # the kernel link address is the ABI contract's KERNEL_LOAD_ADDR
 sed -e "s/@KERNEL_LOAD_ADDR@/$KERNEL_LOAD_ADDR/" -e "s/@KERNEL_HEAP_BASE@/$KERNEL_HEAP_BASE/" linker.ld > kernel.gen.ld
-ld -n -T kernel.gen.ld -o M12.bin $KERNEL_O
-# The Magnos EFI loader (os/M12.EfiLoader, 2026-12-09, 1.2.0 step 3; the only
-# boot path since 2026-12-10 - no BIOS, no GRUB): a UEFI application that
-# enters the kernel in 64-bit long mode (boot.asm _start) with the boot
-# information in the Multiboot2 tag format. Freestanding C, linked straight to
-# PE32+ by GNU ld's i386pep emulation (no gnu-efi, no new package); -fPIE +
-# hidden visibility: no absolute relocations, so the firmware may load it
-# anywhere; --no-insert-timestamp: the same bytes every build. Without gcc /
+ld -n --gc-sections -T kernel.gen.ld -o M12.bin $KERNEL_O
+# The Magnos EFI loader (\EFI\BOOT\BOOTX64.EFI; the only boot path:
+# no BIOS, no GRUB): a UEFI application that enters the kernel
+# in 64-bit long mode (boot.asm _start) with the boot information in the
+# Multiboot2 tag format. C# (os/M12.Boot):
+# boot/ holds what M12AOT --target magnos-efi
+# made of M12.Boot.dll - all of the loader, its entry efi_main
+# too ([UnmanagedCallersOnly]). Assembled in boot/ (never a
+# top-level *.o: those are the kernel's) and linked straight to PE32+ by
+# GNU ld's i386pep emulation; position independent (RIP-relative code,
+# 64-bit data addresses -> PE base relocations): the firmware may load it
+# anywhere; --no-insert-timestamp: the same bytes every build. Without
 # i386pep: no bootable disk - an error.
-[ -f efiloader/loader.c ] || { echo "Error: efiloader/loader.c not staged (os/M12.EfiLoader)"; exit 1; }
-command -v gcc >/dev/null 2>&1 || { echo "Error: gcc not found - the EFI loader cannot be built (sudo apt install -y gcc)"; exit 1; }
+[ ! -f boot/efi.asm ] || { echo "Error: boot/efi.asm is a file of an older build (the loader has no hand-written assembly): Bootstrapper, Delete Bin, then Compile again"; exit 1; }
+[ -f boot/m12_Loader_Main.asm ] || { echo "Error: boot/m12_Loader_Main.asm missing (M12AOT --target magnos-efi M12.Boot.dll -o asm/boot)"; exit 1; }
 ld -V 2>/dev/null | grep -qw i386pep || { echo "Error: this ld has no i386pep emulation (PE32+) - the EFI loader cannot be linked (GNU binutils for x86-64 Linux has it)"; exit 1; }
-gcc -c -O2 -ffreestanding -fno-stack-protector -fno-stack-check -fPIE -fshort-wchar -mno-red-zone \
-    -mgeneral-regs-only -fno-asynchronous-unwind-tables -fno-builtin -fno-ident -fcf-protection=none \
-    -Wall -Wextra -o efiloader.o efiloader/loader.c || { echo "Error: the EFI loader did not compile"; exit 1; }
+for f in boot/*.asm; do
+    nasm -f elf64 "$f" -o "${f%.asm}.o" || { echo "Error: the EFI loader did not assemble ($f)"; exit 1; }
+done
+# position independent: no 32-bit absolute address anywhere (PE has no base
+# relocation for one - it would point into the link-time image)
+if objdump -r boot/*.o | grep -qE 'R_X86_64_(32|32S|16|8) '; then
+    echo "Error: the EFI loader has 32-bit absolute relocations:"; objdump -r boot/*.o | grep -E 'R_X86_64_(32|32S|16|8) ' | head -5; exit 1
+fi
+# first one object of what efi_main reaches (the runtime routines and corlib
+# descriptors no code of the loader names stay out: ld drops sections only
+# among ELF objects); -s: no COFF symbol table (the firmware never loads it)
+ld -r --gc-sections -e efi_main -o boot/loader.rel boot/*.o || { echo "Error: the EFI loader did not link (one object)"; exit 1; }
 ld -m i386pep --subsystem 10 -e efi_main --image-base 0x10000000 --enable-reloc-section --dynamicbase \
-    --no-insert-timestamp -nostdlib -o magnosx64.efi efiloader.o \
+    --no-insert-timestamp -nostdlib -s -o magnosx64.efi boot/loader.rel \
     || { echo "Error: the EFI loader did not link"; exit 1; }
-echo "    EFI loader: magnosx64.efi ($(stat -c %s magnosx64.efi) bytes)"
+echo "    EFI loader: magnosx64.efi ($(stat -c %s magnosx64.efi) bytes, C#)"
 # verify no user shell symbol in kernel
 if nm M12.bin 2>/dev/null | grep -q 'm12_Shell_Main'; then
     echo "WARNING: m12_Shell_Main still in kernel image"
@@ -590,6 +696,8 @@ echo "    OK: FS-base intrinsics bound to process.o"
 # Reproducibility check (build/Check-Deterministic.ps1) stops here: it
 # compares kernel, user ELFs, runtime objects and generated assembly; the
 # disk.img embeds timestamps and is not part of that contract.
+source_stamp > "$LINKED"
+fi          # ---- M12_IMAGE_ONLY ----
 if [ "${M12_SKIP_IMAGE:-0}" = "1" ]; then
     echo "M12_SKIP_IMAGE=1: stopping after link (no disk.img)"
     exit 0
@@ -597,8 +705,8 @@ fi
 
 # ---- Bootable hard disk image (no ISO / CD-ROM) ----
 # QEMU boots from disk.img alone, on UEFI firmware (OVMF) - Magnos is UEFI
-# only since 2026-12-10 (1.2.0): no BIOS boot, no GRUB. Layout (512-byte
-# sectors; GPT since 2026-12-09):
+# only: no BIOS boot, no GRUB. Layout (512-byte
+# sectors; GPT):
 #   LBA 0                protective MBR: one entry of type 0xEE over the disk,
 #                        not active (no boot code), 55AA
 #   LBA 1                the GPT header; LBA 2 .. 33 its 128 entries
@@ -644,8 +752,8 @@ disk_layout_ok() {
     [ "$(stat -c%s disk.img)" = "$((DISK_SECTORS * 512))" ] || return 1
     [ "$(od -An -tx1 -j510 -N2 disk.img | tr -d ' \n')" = "55aa" ] || return 1
     # GPT: the protective MBR's entry (not active: a disk with GRUB's BIOS boot
-    # code - before 2026-12-10 - is recreated), the header's signature,
-    # partition 1's LBAs, no partition 2 (the old BIOS boot partition layout)
+    # code is recreated), the header's signature,
+    # partition 1's LBAs, no partition 2 (a BIOS boot partition's layout)
     [ "$(od -An -tx1 -j446 -N1 disk.img | tr -d ' \n')" = "00" ] || return 1
     [ "$(od -An -tx1 -j450 -N1 disk.img | tr -d ' \n')" = "ee" ] || return 1
     [ "$(od -An -c -j512 -N8 disk.img | tr -d ' \n')" = "EFIPART" ] || return 1
@@ -657,7 +765,7 @@ disk_layout_ok() {
     [ "$(od -An -tu1 -j$((PART_START * 512 + 13)) -N1 disk.img | tr -d ' \n')" = "8" ] || return 1
 }
 if ! disk_layout_ok; then
-    [ -f disk.img ] && echo "    disk.img is not this layout (an MBR one from before 2026-12-09, an old superfloppy?) - recreating"
+    [ -f disk.img ] && echo "    disk.img is not this layout (an MBR one, a superfloppy?) - recreating"
     echo "    creating disk.img (512M: GPT - EFI System Partition (FAT32) at LBA $PART_START)"
     rm -f disk.img
     truncate -s $((DISK_SECTORS * 512)) disk.img
@@ -680,7 +788,7 @@ fi
 # sectors written again). But this build changes the volume from outside
 # (mtools below): the next boot would write that record's old FAT and directory
 # sectors back over the new ones - a file's chain cut, clusters lost
-# (2026-11-30: BOOT/M12.BIN broken, 519 clusters lost, so fsck, crashfs, fserr
+# (BOOT/M12.BIN broken, 519 clusters lost, so fsck, crashfs, fserr
 # and vfscontract failed - every one first wants a clean volume). So a committed
 # record is applied here first, exactly as the mount would apply it (only with
 # a valid checksum - Block.TxChecksum), and marked applied (state 0): the
@@ -751,7 +859,7 @@ else
     img_mkdir BOOT
     img_mkdir EFI
     img_mkdir EFI/BOOT
-    # The loader's list (os/M12.EfiLoader ParseConfig): the kernel and its
+    # The loader's list (os/M12.Boot BootConfig.Parse): the kernel and its
     # command line, then the boot modules in order - module index = service id
     # (USER.ELF 0, VFS 1, ...; SyscallABI.inc SVC_*).
     cat > magnos.cfg << 'MAGNOSCFG'
@@ -823,26 +931,15 @@ MAGNOSCFG
         rm -f "etc_$f"
         echo "    toolchain/etc_$f -> /etc/$f"
     done
-    # Programs that are gone: drop them from older images. kbd.elf and
-    # console.elf were replaced by DEV/VGA.ELF + DEV/KEYBOARD.ELF; the screen
-    # driver was DEV/VIDEOTEXT.ELF before it became DEV/VGA.ELF.
-    mdel -i "$IMG" ::BIN/KBD.ELF 2>/dev/null || true
-    mdel -i "$IMG" ::BIN/CONSOLE.ELF 2>/dev/null || true
-    mdel -i "$IMG" ::DEV/VIDEOTEXT.ELF 2>/dev/null || true
-    # the screen driver DRV/VGA.ELF became DRV/FB.ELF (2026-12-10).
+    # Programs that are gone: drop them from images built before they went
+    # (disk.img is kept between builds while its layout is right; one that
+    # has not the GPT layout is made anew, so only programs removed
+    # since then need a line): the screen driver DRV/VGA.ELF became DRV/FB.ELF;
+    # nothing uses BIN/PIPECAT.ELF, a pipe's reader.
     mdel -i "$IMG" ::DRV/VGA.ELF 2>/dev/null || true
-    # FS.ELF (the old toy FS service - the VFS server replaced it) and SH.ELF
-    # (renamed SHELL.ELF).
-    mdel -i "$IMG" ::BIN/FS.ELF 2>/dev/null || true
-    mdel -i "$IMG" ::BIN/SH.ELF 2>/dev/null || true
-    # The VFS server moved from BOOT/ to DEV/ with the rest of the FS stack.
-    mdel -i "$IMG" ::BOOT/VFS.ELF 2>/dev/null || true
-    # The input service moved from BIN/ to DEV/ with the other device programs.
-    mdel -i "$IMG" ::BIN/INPUT.ELF 2>/dev/null || true
-    # The IDE driver is gone (2026-11-22): the disk driver is DRV/AHCI.ELF.
-    mdel -i "$IMG" ::DRV/ATA.ELF 2>/dev/null || true
-    # the LP64 personality became the LAL (2026-12-01): its test is BIN/LALT.ELF.
-    mdel -i "$IMG" ::BIN/LP64T.ELF 2>/dev/null || true
+    mdel -i "$IMG" ::BIN/PIPECAT.ELF 2>/dev/null || true
+    # built without the -O0 copy: never compare with an older build's
+    [ -f ctest0.elf ] || mdel -i "$IMG" ::BIN/CTEST0.ELF 2>/dev/null || true
     for pair in \
         vfs.elf:SRV/VFS.ELF \
         block.elf:SRV/BLOCK.ELF \
@@ -868,8 +965,8 @@ MAGNOSCFG
         info.elf:BIN/INFO.ELF \
         test.elf:BIN/TEST.ELF \
         ctest.elf:BIN/CTEST.ELF \
+        threadt.elf:BIN/THREADT.ELF \
         ctest0.elf:BIN/CTEST0.ELF \
-        pipecat.elf:BIN/PIPECAT.ELF \
         cat.elf:BIN/CAT.ELF \
         ls.elf:BIN/LS.ELF \
         mkdir.elf:BIN/MKDIR.ELF \

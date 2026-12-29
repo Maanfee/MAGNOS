@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 # M12 boots from the hard disk image alone (no ISO / CD-ROM), on UEFI firmware
-# (OVMF; Magnos is UEFI only since 2026-12-10 - no BIOS, no GRUB): disk.img is
+# (OVMF; Magnos is UEFI only - no BIOS, no GRUB): disk.img is
 # GPT with one EFI System Partition (FAT32) holding EFI/BOOT/BOOTX64.EFI (the
 # Magnos EFI loader), BOOT/MAGNOS.CFG, BOOT/M12.BIN, BOOT/USER.ELF and the
 # rootfs. build.sh creates/updates it (and recreates an old-format one);
@@ -42,20 +42,20 @@ cp "$OVMF_VARS" /tmp/m12-ovmf-vars.fd
 # 0xCF8/0xCFC). The two root ports with an e1000e behind each are for `test msi`
 # (MSI-X, extended configuration space); nobody drives those cards.
 #
-# Magnos boots from the USB disk (since 2026-12-06): disk.img is a usb-storage
+# Magnos boots from the USB disk: disk.img is a usb-storage
 # device on the xHCI controller and OVMF boots from it (bootindex 0); its
 # FAT32 partition is the root volume (SRV/BLOCK.ELF, SRV/USBDISK.ELF,
 # DRV/XHCI.ELF - docs/EN/Devices.md). The AHCI (SATA) and NVMe disks are
 # secondary volumes, mounted at /SATA and /NVME.
 #
 # The keyboard is a USB keyboard on an xHCI controller (DRV/KEYBOARD.ELF,
-# os/M12.User/Drivers/xHCI.cs); QEMU sends this window's keys to it. The PS/2
-# keyboard driver was removed on 2026-11-23.
+# os/M12.User/Drivers/xHCI.cs); QEMU sends this window's keys to it. There is
+# no PS/2 keyboard driver.
 #
 # Network (as the test harness has it): three e1000e (82574, MSI-X) behind root
 # ports - the PCI manager gives the first to DRV/E1000.ELF (M12's network), the
 # other two are free for `test msi` and `test pci`. No e1000 (82540EM): it has only
-# a line (INTx), and no line is used since 2026-12-02. `test net` / `test sock` fetch a page from
+# a line (INTx), and no line is used. `test net` / `test sock` fetch a page from
 # 10.0.2.2:8099, which QEMU forwards to this host's 127.0.0.1:8099: a small
 # HTTP server for that runs while QEMU does (an empty directory, reachable
 # from this machine only), unless something already listens there.
@@ -88,6 +88,8 @@ make_vol_img nvme.img M12NVME 4d31324e
 # nothing different for it - on real hardware there is no such disk).
 [ -f disk3.img ] || truncate -s 64M disk3.img
 [ -f disk4.img ] || truncate -s 16M disk4.img
+# Every disk's serial number begins m12test or m12slow: only such a disk is written
+# by the tests that write raw sectors (TestDisk in DiskTestProtocol.cs).
 # (disk2.img and usb.img of older layouts are no longer used.)
 qemu-system-x86_64 \
     -machine q35 \
@@ -95,20 +97,20 @@ qemu-system-x86_64 \
     -drive if=pflash,format=raw,unit=1,file=/tmp/m12-ovmf-vars.fd \
     -accel kvm \
     -smp 8 \
-    -cpu qemu64,+x2apic,+tsc-deadline,-svm \
+    -cpu qemu64,+x2apic,+tsc-deadline,+invtsc,-svm \
     -drive id=d2,file=sata.img,format=raw,if=none \
-    -device ide-hd,drive=d2,bus=ide.0 \
+    -device ide-hd,drive=d2,bus=ide.0,serial=m12testsata \
     -drive id=d3,file=disk3.img,format=raw,if=none \
-    -device ide-hd,drive=d3,bus=ide.1 \
+    -device ide-hd,drive=d3,bus=ide.1,serial=m12testdisk3 \
     -drive id=d4,file=disk4.img,format=raw,if=none,throttling.iops-total=100 \
     -device ide-hd,drive=d4,bus=ide.2,serial=m12slowncq \
     -drive id=d1,file=nvme.img,format=raw,if=none \
     -device pcie-root-port,id=rpn,chassis=3,slot=6 \
-    -device nvme,serial=m12nvme,drive=d1,bus=rpn,logical_block_size=4096,physical_block_size=4096 \
+    -device nvme,serial=m12testnvme,drive=d1,bus=rpn,logical_block_size=4096,physical_block_size=4096 \
     -device qemu-xhci,id=xhci \
     -device usb-kbd,bus=xhci.0 \
     -drive id=d0,file=disk.img,format=raw,if=none \
-    -device usb-storage,bus=xhci.0,drive=d0,serial=m12usbdisk,bootindex=0 \
+    -device usb-storage,bus=xhci.0,drive=d0,serial=m12testusb,bootindex=0 \
     -device pcie-root-port,id=rp0,chassis=1,slot=4 \
     -netdev user,id=n9 \
     -device e1000e,bus=rp0,netdev=n9 \

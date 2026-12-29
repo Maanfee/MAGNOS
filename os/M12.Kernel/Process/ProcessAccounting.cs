@@ -8,6 +8,9 @@ namespace M12.Kernel;
 /// child's total for that wait (wait4's rusage), and added to the reaper's
 /// children total (getrusage RUSAGE_CHILDREN). M12 does not tell user from
 /// system time: it is all ru_utime.
+///
+/// The time a process was READY and no CPU ran it is kept the same way, in
+/// microseconds: its own, and its reaped children's (PI_SMP 169).
 /// </summary>
 public static partial class Process
 {
@@ -49,10 +52,32 @@ public static partial class Process
         {
             Table[reaper].LastWaitTicks = total;
             Table[reaper].ChildTicks = Table[reaper].ChildTicks + total;
+            Table[reaper].ChildWaitedUs = Table[reaper].ChildWaitedUs + Table[child].WaitedUs + Table[child].ChildWaitedUs;
         }
+        Table[child].WaitedUs = 0;
+        Table[child].ChildWaitedUs = 0;
         Table[child].CpuTicks = 0;
         Table[child].ChildTicks = 0;
         Table[child].LastWaitTicks = 0;
+    }
+
+    /// <summary>p was in a ready queue for us microseconds and now runs
+    /// (Scheduler.Dequeue, under its lock: two threads of one process may
+    /// start on two CPUs at once).</summary>
+    public static void AccountWaited(int p, long us)
+    {
+        int owner = MmOf(p);
+        Table[owner].WaitedUs = Table[owner].WaitedUs + us;
+    }
+
+    /// <summary>PI_SMP 169: the milliseconds the reaped children of the caller
+    /// (and theirs) waited in the ready queues, since it started. Work that took
+    /// long while it did not wait was slow because the CPU was (a VM's host gave
+    /// it to others), not for the scheduler. Nobody else's waiting is in it.</summary>
+    public static int ChildrenWaitedMs()
+    {
+        int p = GetCurrentId();
+        return p < 0 ? 0 : (int)(Table[MmOf(p)].ChildWaitedUs / 1000);
     }
 
     /// <summary>who: 0 = pid's process, 1 = its reaped children, 2 = the
@@ -71,7 +96,7 @@ public static partial class Process
 
     /// <summary>A Linux struct rusage (144 bytes) at user address buf:
     /// ru_utime = ms, everything else 0. 0, or -1 (not writable).</summary>
-    private static int PutRusage(int buf, long ms)
+    private static int PutRusage(long buf, long ms)
     {
         if (UserAccess.IsValidUserBufferForWrite(buf, 144) == 0)
             return -1;

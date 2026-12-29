@@ -1,4 +1,5 @@
-﻿namespace M12.Kernel;
+﻿using X64 = M12.Arch.Common.X64;
+namespace M12.Kernel;
 
 /// <summary>
 /// IPC: multi-slot mailbox per process + named Ports.
@@ -6,7 +7,7 @@
 public static class IPC
 {
     public const int QUEUE_DEPTH = 32;
-    public const int MAX_PORTS = 64;   // the FS-stack servers hold several; 16 left too few (test portstress deadlocked), 32 too few once the USB volume's servers came (2026-12-05: portstress code 17)
+    public const int MAX_PORTS = 64;   // the FS-stack servers hold several; 16 left too few (test portstress deadlocked), 32 too few once the USB volume's servers came (portstress code 17)
 
     // Shm.cs integration: WaitPort used to only ever be -1 ("blocked
     // on my own scalar mailbox") or >=0 (a real port id). A third blocked
@@ -32,9 +33,9 @@ public static class IPC
         public int MailHead;
         public int MailTail;
         public int MailCount;
-        public int RecvOutPtr;
+        public long RecvOutPtr;                  // user addresses: 64 bits (step 4.4)
         public int WaitPort;           // which port a BLOCKED process waits on (-1 = pid mailbox)
-        public int PendingWritePtr;    // see the deferred-write doc comment below
+        public long PendingWritePtr;   // see the deferred-write doc comment below
         public int PendingWriteVal;
 
         // Shm.cs integration: a shm message carries three values
@@ -45,9 +46,9 @@ public static class IPC
         // treatment (see Shm.MapInto's doc comment: AddressSpace.Map is
         // cross-CR3-safe) - it goes out through SetSyscallReturn instead,
         // exactly like the existing scalar `data` return value.
-        public int PendingWriteTypePtr;
+        public long PendingWriteTypePtr;
         public int PendingWriteTypeVal;
-        public int PendingWriteLenPtr;
+        public long PendingWriteLenPtr;
         public int PendingWriteLenVal;
 
         // This pid's own separate shm-message queue (parallel to
@@ -58,9 +59,9 @@ public static class IPC
         public int MailShmHead;
         public int MailShmTail;
         public int MailShmCount;
-        public int ShmRecvSenderPtr;
-        public int ShmRecvTypePtr;
-        public int ShmRecvLenPtr;
+        public long ShmRecvSenderPtr;
+        public long ShmRecvTypePtr;
+        public long ShmRecvLenPtr;
     }
 
     private struct PortRecord
@@ -70,7 +71,7 @@ public static class IPC
         public int PortHead;
         public int PortTail;
         public int PortCount;
-        public int PortRecvOutPtr;
+        public long PortRecvOutPtr;
         // Bumped on every PortCreate of this slot, never reset: part of the
         // handle userland holds (see PortHandle), so a handle to a port
         // whose owner died is rejected even after the slot is reused.
@@ -163,7 +164,7 @@ public static class IPC
     // whichever CR3 the calling process had; nothing switches it mid-syscall).
     // outSenderPtr/PortRecvOutPtr are pointers into the RECEIVER's own private
     // heap, not the sender's, so writing them here (Memory.WriteU32 is a raw
-    // `mov [ptr], val` under memory.asm - correct only for identity-mapped/
+    // `mov [ptr], val` - correct only for identity-mapped/
     // kernel memory, not a specific process's user VA) would land in whatever
     // the sender happens to have mapped at that same virtual address - garbage
     // if it's mapped to something else, or an unmapped-page fault (e.g. a
@@ -205,21 +206,31 @@ public static class IPC
     }
 
     /// <summary>The slots grew to n (Process.GrowSlots; at boot: from none): the
-    /// mailboxes follow, the new ones empty.</summary>
-    public static void Grow(int n)
+    /// mailboxes follow, the new ones empty. 1 = grown; 0 = no memory,
+    /// nothing changed.</summary>
+    public static int Grow(int n)
     {
         int old = 0;
         if (MailboxTable != null)
             old = MailboxTable.Length;
         int m = n * QUEUE_DEPTH;
-        MailSender = Process.GrowInts(MailSender, m);
-        MailBirth = Process.GrowInts(MailBirth, m);
-        MailData = Process.GrowInts(MailData, m);
-        MailShmSender = Process.GrowInts(MailShmSender, m);
-        MailShmBirth = Process.GrowInts(MailShmBirth, m);
-        MailShmType = Process.GrowInts(MailShmType, m);
-        MailShmId = Process.GrowInts(MailShmId, m);
+        int[] nMailSender = Process.GrowInts(MailSender, m);
+        int[] nMailBirth = Process.GrowInts(MailBirth, m);
+        int[] nMailData = Process.GrowInts(MailData, m);
+        int[] nMailShmSender = Process.GrowInts(MailShmSender, m);
+        int[] nMailShmBirth = Process.GrowInts(MailShmBirth, m);
+        int[] nMailShmType = Process.GrowInts(MailShmType, m);
+        int[] nMailShmId = Process.GrowInts(MailShmId, m);
         MailboxRecord[] t = new MailboxRecord[n];
+        if (t == null || nMailSender == null || nMailBirth == null || nMailData == null || nMailShmSender == null || nMailShmBirth == null || nMailShmType == null || nMailShmId == null)
+            return 0;                       // no memory: every table as it was
+        MailSender = nMailSender;
+        MailBirth = nMailBirth;
+        MailData = nMailData;
+        MailShmSender = nMailShmSender;
+        MailShmBirth = nMailShmBirth;
+        MailShmType = nMailShmType;
+        MailShmId = nMailShmId;
         int i = 0;
         while (i < n)
         {
@@ -248,6 +259,7 @@ public static class IPC
             i = i + 1;
         }
         MailboxTable = t;
+        return 1;
     }
 
     /// <summary>
@@ -368,7 +380,7 @@ public static class IPC
         if (st == Process.STATE_BLOCKED && MailboxTable[targetPid].WaitPort == WAIT_NONE
             && Process.GetWaitReason(targetPid) == Process.WAITREASON_IPCRECEIVE)
         {
-            int outPtr = MailboxTable[targetPid].RecvOutPtr;
+            long outPtr = MailboxTable[targetPid].RecvOutPtr;
             if (outPtr != 0)
             {
                 if (MailboxTable[targetPid].PendingWritePtr != 0)
@@ -414,7 +426,7 @@ public static class IPC
     }
 
     /// <summary>flags RECV_NOWAIT: an empty mailbox is EAGAIN, never a block.</summary>
-    public static int Recv(int outSenderPtr, int recvFlags)
+    public static int Recv(long outSenderPtr, int recvFlags)
     {
         int pid = Process.GetCurrentId();
         if (pid < 0)
@@ -523,14 +535,14 @@ public static class IPC
             && Process.GetWaitReason(targetPid) == Process.WAITREASON_SHMRECEIVE)
         {
             long targetCr3 = Process.GetCr3(targetPid);
-            int vaddr = SHM.MapInto(shmId, targetPid, targetCr3);
+            long vaddr = SHM.MapInto(shmId, targetPid, targetCr3);
             if (vaddr < 0)
             {
                 X64.RestoreFlags(flags);
                 return Capability.Fail(Capability.ENOMEM);
             }
 
-            int senderPtr = MailboxTable[targetPid].ShmRecvSenderPtr;
+            long senderPtr = MailboxTable[targetPid].ShmRecvSenderPtr;
             if (senderPtr != 0)
             {
                 if (MailboxTable[targetPid].PendingWritePtr != 0)
@@ -538,13 +550,13 @@ public static class IPC
                 MailboxTable[targetPid].PendingWritePtr = senderPtr;
                 MailboxTable[targetPid].PendingWriteVal = Process.PidOfSlot(self);
             }
-            int typePtr = MailboxTable[targetPid].ShmRecvTypePtr;
+            long typePtr = MailboxTable[targetPid].ShmRecvTypePtr;
             if (typePtr != 0)
             {
                 MailboxTable[targetPid].PendingWriteTypePtr = typePtr;
                 MailboxTable[targetPid].PendingWriteTypeVal = type;
             }
-            int lenPtr = MailboxTable[targetPid].ShmRecvLenPtr;
+            long lenPtr = MailboxTable[targetPid].ShmRecvLenPtr;
             if (lenPtr != 0)
             {
                 MailboxTable[targetPid].PendingWriteLenPtr = lenPtr;
@@ -591,9 +603,9 @@ public static class IPC
     /// takes whichever came first, and with another sender's queued ahead of
     /// it took THAT one: the server then served on a client's shm as its own
     /// channel and dropped the client's HELLO (BLOCK.ELF waited 11 s for the
-    /// AHCI server at boot on 2 CPUs, 2026-11-30).
+    /// AHCI server at boot on 2 CPUs).
     /// </summary>
-    public static int RecvShmFrom(int from, int outTypePtr, int outLenPtr)
+    public static long RecvShmFrom(int from, long outTypePtr, long outLenPtr)
     {
         int pid = Process.GetCurrentId();
         if (pid < 0 || from <= 0)
@@ -650,7 +662,7 @@ public static class IPC
         msgDelivered = msgDelivered + 1;
         X64.RestoreFlags(flags);
 
-        int vaddr = SHM.MapInto(shmId, pid, Process.GetCurrentCr3());
+        long vaddr = SHM.MapInto(shmId, pid, Process.GetCurrentCr3());
         if (vaddr < 0)
             return Capability.Fail(Capability.ENOENT);
         if (outTypePtr != 0)
@@ -665,7 +677,7 @@ public static class IPC
     /// (optional - 0 skips) out-pointers, returns the already-mapped buffer
     /// VA (or -1/errno). No separate "map" syscall needed - see SendShm.
     /// </summary>
-    public static int RecvShm(int outSenderPtr, int outTypePtr, int outLenPtr)
+    public static long RecvShm(long outSenderPtr, long outTypePtr, long outLenPtr)
     {
         int pid = Process.GetCurrentId();
         if (pid < 0)
@@ -699,7 +711,7 @@ public static class IPC
             // map and write out-pointers directly, no deferral needed. Slot
             // already drained above, so this doesn't need to stay under
             // SlotIpc (SHM.cs has no lock of its own to conflict with).
-            int vaddr = SHM.MapInto(shmId, pid, Process.GetCurrentCr3());
+            long vaddr = SHM.MapInto(shmId, pid, Process.GetCurrentCr3());
             if (vaddr < 0)
                 return Capability.Fail(Capability.ENOENT);
             if (outSenderPtr != 0)
@@ -810,7 +822,7 @@ public static class IPC
             if (st == Process.STATE_BLOCKED && MailboxTable[owner].WaitPort == portId
                 && Process.GetWaitReason(owner) == Process.WAITREASON_PORTRECEIVE)
             {
-                int outPtr = PortTable[portId].PortRecvOutPtr;
+                long outPtr = PortTable[portId].PortRecvOutPtr;
                 if (outPtr != 0)
                 {
                     if (MailboxTable[owner].PendingWritePtr != 0)
@@ -936,7 +948,7 @@ public static class IPC
             if (st == Process.STATE_BLOCKED && MailboxTable[owner].WaitPort == portId
                 && Process.GetWaitReason(owner) == Process.WAITREASON_PORTRECEIVE)
             {
-                int outPtr = PortTable[portId].PortRecvOutPtr;
+                long outPtr = PortTable[portId].PortRecvOutPtr;
                 if (outPtr != 0)
                 {
                     if (MailboxTable[owner].PendingWritePtr != 0)
@@ -994,7 +1006,7 @@ public static class IPC
     /// is received. 1 (a server's reply, then its next request): the reply
     /// is sent if it can be, the receive happens anyway.
     /// </summary>
-    public static int PortCall(int sendHandle, int data, int recvHandle, int outSenderPtr, int bestEffort)
+    public static int PortCall(int sendHandle, int data, int recvHandle, long outSenderPtr, int bestEffort)
     {
         int r = PortSend(sendHandle, data);
         if (r != 0 && bestEffort == 0)
@@ -1014,7 +1026,7 @@ public static class IPC
     /// Receive from a port (only owner). Blocks if empty - unless the handle
     /// carries PORT_RECV_NOWAIT: then an empty port is EAGAIN.
     /// </summary>
-    public static int PortRecv(int handle, int outSenderPtr)
+    public static int PortRecv(int handle, long outSenderPtr)
     {
         int pid = Process.GetCurrentId();
         if (pid < 0)
@@ -1227,7 +1239,7 @@ public static class IPC
     /// from senderPid leaves in pid's mailbox (pid blocked, not run since) -
     /// the sender id waiting for SwitchTo to write it at ptr, in pid's own
     /// address space (checked there, at the write). 0, or EFAULT.</summary>
-    public static int TestPendingSender(int pid, int ptr, int senderPid)
+    public static int TestPendingSender(int pid, long ptr, int senderPid)
     {
         if (pid < 0 || pid >= Process.SlotCap || ptr == 0)
             return Capability.Fail(Capability.EFAULT);
@@ -1245,7 +1257,7 @@ public static class IPC
     {
         if (pid < 0 || pid >= Process.SlotCap)
             return;
-        int ptr = MailboxTable[pid].PendingWritePtr;
+        long ptr = MailboxTable[pid].PendingWritePtr;
         if (ptr != 0)
         {
             // SwitchTo has set pid current and loaded its CR3, so the
@@ -1257,13 +1269,13 @@ public static class IPC
         // SendShm's fast path may also have queued a type/length write
         // for this same pid alongside (or instead of) the sender write above
         // - same reasoning, same CR3 requirement, just two more scalars.
-        int typePtr = MailboxTable[pid].PendingWriteTypePtr;
+        long typePtr = MailboxTable[pid].PendingWriteTypePtr;
         if (typePtr != 0)
         {
             UserCopy.WriteU32ToUser(typePtr, MailboxTable[pid].PendingWriteTypeVal);
             MailboxTable[pid].PendingWriteTypePtr = 0;
         }
-        int lenPtr = MailboxTable[pid].PendingWriteLenPtr;
+        long lenPtr = MailboxTable[pid].PendingWriteLenPtr;
         if (lenPtr != 0)
         {
             UserCopy.WriteU32ToUser(lenPtr, MailboxTable[pid].PendingWriteLenVal);

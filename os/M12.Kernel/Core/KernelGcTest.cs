@@ -38,7 +38,7 @@ public class KgcNode : KgcBase
 
 /// <summary>
 /// PI_KGC (`test kgc`): the kernel's heap is scanned precisely (docs/EN/GC.md
-/// §13) - each block's layout (Program.cs gcPreciseHeap, also for
+/// §13) - each block's layout (M12AOT: GcLayouts.PreciseHeap, also for
 /// M12_Kernel) says which of its words may hold a reference.
 ///   1. byte arrays whose addresses are kept only as numbers in a long[]
 ///      are freed by a collection (a conservative scan of the long[] kept
@@ -51,7 +51,15 @@ public class KgcNode : KgcBase
 ///   4. the stack is read precisely in compiled frames (docs/EN/GC.md §14):
 ///      16 dead 4KB blocks whose addresses only a caller frame's local of
 ///      16 longs holds are freed, while a block that frame holds through a
-///      real reference stays, unchanged, and the scan read frames precisely.
+///      real reference stays, unchanged, and the scan read frames precisely;
+///   5. a full heap: garbage for more than the whole heap, with no collection
+///      asked for - the allocator collects by itself (m12_rt_heap_more,
+///      runtime.asm) and every request succeeds; one bigger than the heap
+///      gets null, at once; a live block stays unchanged and the heap verifies;
+///   6. Gc.RegisterRoot: a block whose address only a plain static long holds
+///      stays while that word is a registered root and is freed after
+///      UnregisterRoot; a full table answers 0 and changes nothing; a
+///      reference inside a struct-typed static is a root.
 /// Runs inside one syscall, under the big kernel lock: the collection is the
 /// kernel's own (its roots: the statics and this CPU's stack).
 /// </summary>
@@ -135,7 +143,91 @@ public static class KernelGcTest
         Check(10, stackKept < StackBlocks * StackBlockBytes / 4);
         Check(11, stackFrames > 0);
         Check(12, Gc.Verify() == 0);
+
+        // 5. a full heap
+        byte[] live = Bytes(78, 6);
+        Check(15, FillHeap() == 0);
+        Check(16, TooBig());
+        Check(17, BytesOk(live, 78, 6));
+        Check(18, Gc.Verify() == 0);
+
+        // 6. the roots
+        RootPart();
+        Check(25, Gc.Verify() == 0);
+        Gc.Collect();                           // leave the garbage to no one
         return firstFail;
+    }
+
+    private static long rootWord;            // 6: an address as a number
+    private static KgcPair rootPair;         // 6: references inside a struct
+
+    private static unsafe void RootPart()
+    {
+        rootPair.Bytes = Bytes(79, 7);
+        rootPair.Arr = new int[1];
+        rootPair.Arr[0] = 4242;
+        rootWord = MakeDead();
+        int count = Gc.RootCount();
+        fixed (long* slot = &rootWord)
+        {
+            Check(19, Gc.RegisterRoot((nint)slot) == 1 && Gc.RootCount() == count + 1);
+            Scrub(40);
+            Churn();
+            CollectHere();
+            Churn();
+            int free0 = Gc.FreeBytes();
+            Check(20, *(byte*)rootWord == 1);
+            Check(21, BytesOk(rootPair.Bytes, 79, 7) && rootPair.Arr[0] == 4242);
+            CollectHere();
+            free0 = Gc.FreeBytes();
+            int heap0 = Gc.HeapUsed();
+            Gc.UnregisterRoot((nint)slot);
+            Check(22, Gc.RootCount() == count);
+            Scrub(40);
+            CollectHere();
+            Check(23, Gc.FreeBytes() - free0 - (Gc.HeapUsed() - heap0) >= StackBlockBytes);
+
+            // full: every free place, then one more
+            int n = 0;
+            while (n <= M12.Abi.GcABI.GC_MAX_ROOTS && Gc.RegisterRoot((nint)slot) == 1)
+                n = n + 1;
+            Check(24, n == M12.Abi.GcABI.GC_MAX_ROOTS && Gc.RootCount() == count + n);
+            rootWord = 0;
+            while (n > 0)
+            {
+                Gc.UnregisterRoot((nint)slot);
+                n = n - 1;
+            }
+            Check(26, Gc.RootCount() == count);
+        }
+        rootPair.Bytes = null;
+        rootPair.Arr = null;
+    }
+
+    private const int FillBlockBytes = 65536;
+
+    // 1.25 heaps of garbage: the requests that got null. The timer cannot
+    // collect in between (one syscall, interrupts off, under the big lock).
+    private static int FillHeap()
+    {
+        int failed = 0;
+        int n = M12.Abi.MemoryLayout.KERNEL_HEAP_SIZE / FillBlockBytes * 5 / 4;
+        while (n > 0)
+        {
+            byte[] junk = new byte[FillBlockBytes - 24];
+            if (junk == null)
+                failed = failed + 1;
+            else
+                junk[0] = 1;
+            n = n - 1;
+        }
+        return failed;
+    }
+
+    private static bool TooBig()
+    {
+        byte[] big = new byte[M12.Abi.MemoryLayout.KERNEL_HEAP_SIZE];
+        return big == null;
     }
 
     private const int StackBlocks = 16;

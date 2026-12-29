@@ -132,13 +132,15 @@ static inline void m12_console_stdio(void)
 static inline int m12_shm_create(int bytes) { return m12_sys(M12_SYS_SHM_CREATE, bytes, 0, 0); }
 static inline int m12_shm_detach(int handle) { return m12_sys(M12_SYS_SHM_DETACH, handle, 0, 0); }
 static inline int m12_send_shm(int pid, int type, int handle) { return m12_sys(M12_SYS_SEND_SHM, pid, type, handle); }
-/* the next shm message: its address in this process; sender / type / length out */
+/* the next shm message: its address in this process; sender / type / length out.
+ * The whole rax: the shm window is in the high window. */
 static inline void *m12_recv_shm(int *sender, int *type, int *len)
 {
-    int r = m12_sys(M12_SYS_RECV_SHM, (long)(uintptr_t)sender, (long)(uintptr_t)type, (long)(uintptr_t)len);
+    long r;
+    __asm__ volatile("int $0x80" : "=a"(r) : "a"((long)M12_SYS_RECV_SHM), "c"((long)(uintptr_t)sender), "d"((long)(uintptr_t)type), "b"((long)(uintptr_t)len) : "memory");
     if (r == -1)
         return NULL;
-    return (void *)(uintptr_t)(uint32_t)r;
+    return (void *)(uintptr_t)r;
 }
 
 /* SYS_NETIO(op | id << 8, buf, len): the count, or -1 (errno: m12_errno).
@@ -168,6 +170,20 @@ static inline int m12_dev(int op, int a, int b, int c)
     m12_devblk[6] = 0;
     m12_devblk[7] = 0;
     return m12_sys(M12_SYS_DEV, op, (long)(uintptr_t)m12_devblk, 0);
+}
+/* DEV_MAP_BAR / DEV_DMA_ALLOC: the address, whole (device windows are in the
+ * high window, where m12_dev's int cut them), or -1 */
+static inline long m12_dev_addr(int op, int a, int b, int c)
+{
+    long r;
+    m12_devblk[0] = a;
+    m12_devblk[1] = b;
+    m12_devblk[2] = c;
+    m12_devblk[3] = 0;
+    m12_devblk[6] = 0;
+    m12_devblk[7] = 0;
+    __asm__ volatile("int $0x80" : "=a"(r) : "a"((long)M12_SYS_DEV), "c"((long)op), "d"((long)(uintptr_t)m12_devblk), "b"(0L) : "memory");
+    return r;
 }
 static inline uint64_t m12_dev_phys(void)
 {

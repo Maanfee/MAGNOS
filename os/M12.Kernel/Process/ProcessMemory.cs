@@ -28,7 +28,7 @@ public static partial class Process
     /// CPU running a thread of this space could still reach a frame already
     /// handed to another process.
     /// </summary>
-    private static void RollbackSbrkGrow(long cr3, int start, int end)
+    private static void RollbackSbrkGrow(long cr3, long start, long end)
     {
         if (start < end)
             AddressSpace.UnmapReleaseRange(cr3, start, end);
@@ -43,7 +43,7 @@ public static partial class Process
     /// for the copy = ENOMEM. A shared page that is not COW (read-only in
     /// both processes) gets a private copy here, still read-only.
     /// </summary>
-    private static int ZeroHeapTail(long cr3, int newBreak, int tail, long tailPhys, int pid, int pageEnd, int oldBreak)
+    private static int ZeroHeapTail(long cr3, long newBreak, int tail, long tailPhys, int pid, long pageEnd, long oldBreak)
     {
         if (Memory.RefCountOf(tailPhys) == 1)
         {
@@ -104,7 +104,7 @@ public static partial class Process
     // a grow of more pages than this maps the zero frame (Sbrk)
     private const int LazyGrowPages = 64;
 
-    public static int Sbrk(int delta)
+    public static long Sbrk(long delta)
     {
         int pid = GetCurrentId();
         if (pid < 0 || pid >= SlotCap)
@@ -117,20 +117,20 @@ public static partial class Process
         if (cr3 == 0)
             return Capability.Fail(Capability.EINVAL);
 
-        int oldBreak = Table[pid].HeapEnd;
+        long oldBreak = Table[pid].HeapEnd;
         if (delta == 0)
             return oldBreak;
 
-        int heapLimit = AddressSpace.HeapBase + AddressSpace.HeapMaxSize;
-        // 64-bit so a huge delta cannot wrap: in 32 bits oldBreak + 0x7FFFFFFF
-        // went negative and was refused as EINVAL ("below the heap") instead
-        // of ENOMEM ("too big"). Still refused either way - nothing mapped.
-        long wanted = (long)oldBreak + delta;
-        if (wanted < AddressSpace.HeapBase)
+        long heapLimit = AddressSpace.HeapBase + AddressSpace.HeapMaxSize;
+        // The delta against the room on each side, never oldBreak + delta: a
+        // 64-bit delta (whole) near long.MaxValue would wrap
+        // and be refused as EINVAL ("below the heap") instead of ENOMEM ("too
+        // big"), as 0x7FFFFFFF did in 32 bits. Nothing mapped either way.
+        if (delta < AddressSpace.HeapBase - oldBreak)
             return Capability.Fail(Capability.EINVAL);
-        if (wanted > heapLimit)
+        if (delta > heapLimit - oldBreak)
             return Capability.Fail(Capability.ENOMEM);
-        int newBreak = (int)wanted;
+        long newBreak = oldBreak + delta;
 
         long pt0 = Prof.Now();               // `test sbrkbench`: Prof 14 grow / 15 shrink
         int flags = Paging.Present | Paging.Writable | Paging.User | Paging.NoExecute; // W^X: heap is data, never code
@@ -138,12 +138,12 @@ public static partial class Process
         if (delta > 0)
         {
             // Grow: map new pages [oldBreak, newBreak)
-            int loopStart = oldBreak & -Memory.FrameSize;
+            long loopStart = oldBreak & -(long)Memory.FrameSize;
             // if oldBreak is mid-page, start from next full page
             if (loopStart < oldBreak)
                 loopStart = loopStart + Memory.FrameSize;
-            int page = loopStart;
-            int last = (newBreak + Memory.FrameSize - 1) & -Memory.FrameSize;
+            long page = loopStart;
+            long last = (newBreak + Memory.FrameSize - 1) & -(long)Memory.FrameSize;
             // Fast: every new page maps the shared zero frame, copy-on-write
             // (as an anonymous mmap: VMA.Mmap) - a page gets a frame of its
             // own at its first write (Paging.ResolveCowPage; a kernel write
@@ -159,10 +159,10 @@ public static partial class Process
             // allocation) is allocated as before too: ~110 us at most, and a
             // process's small heap keeps its frames from the grow on.
             long zero = VMA.GetZeroFrame();
-            int want = (last - loopStart) / Memory.FrameSize;
+            int want = (int)((last - loopStart) / Memory.FrameSize);
             if (want > LazyGrowPages && zero != 0 && Memory.AddRefs(zero, want) == 0)
             {
-                int stop = Paging.MapRangeTo(cr3, loopStart, last, zero,
+                long stop = Paging.MapRangeTo(cr3, loopStart, last, zero,
                     Paging.Present | Paging.User | Paging.NoExecute | Paging.Cow);
                 int mapped = Paging.MappedByRange;
                 if (mapped < want)
@@ -208,8 +208,8 @@ public static partial class Process
             // it back. Through the user mapping: a COW page is split first,
             // never written under the other process. The heap window is opened
             // to the page end for just this copy (interrupts are off).
-            int pageEnd = (newBreak + Memory.FrameSize - 1) & -Memory.FrameSize;
-            int tail = pageEnd - newBreak;
+            long pageEnd = (newBreak + Memory.FrameSize - 1) & -(long)Memory.FrameSize;
+            int tail = (int)(pageEnd - newBreak);
             long tailPhys = AddressSpace.Translate(cr3, newBreak & -Memory.FrameSize) & Paging.PhysMask;
             // (a page still on the zero frame reads zero already: not split
             // just to be written with zeros)
@@ -229,8 +229,8 @@ public static partial class Process
             // Free: after fork() a heap page is COW-shared with the other
             // process (CloneRange retained it); the zero frame's pages give
             // their references back in one step.
-            int page = (newBreak + Memory.FrameSize - 1) & -Memory.FrameSize;
-            int last = (oldBreak + Memory.FrameSize - 1) & -Memory.FrameSize;
+            long page = (newBreak + Memory.FrameSize - 1) & -(long)Memory.FrameSize;
+            long last = (oldBreak + Memory.FrameSize - 1) & -(long)Memory.FrameSize;
             if (page < last)
                 AddressSpace.UnmapReleaseRange(cr3, page, last);
         }
@@ -253,7 +253,7 @@ public static partial class Process
 
     /// <summary>Sys.Protect (native, frozen): the page holding virt; prot 0
     /// is read-only there.</summary>
-    public static int Protect(int virt, int prot)
+    public static int Protect(long virt, int prot)
     {
         return ProtectRange(virt & -Memory.FrameSize, Memory.FrameSize, prot, 0);
     }
@@ -265,7 +265,7 @@ public static partial class Process
     /// PROT_NONE (LAL only) - no access at all, see VMA.PROT_NONE_K.
     /// All or nothing (VMA.ProtectRange).
     /// </summary>
-    public static int ProtectRange(int start, int len, int prot, int noAccess)
+    public static int ProtectRange(long start, long len, int prot, int noAccess)
     {
         int pid = MemOf(GetCurrentId());
         if (pid < 0 || pid >= SlotCap)
@@ -275,9 +275,14 @@ public static partial class Process
             return Capability.Fail(Capability.EINVAL);
         if ((start & (Memory.FrameSize - 1)) != 0 || len <= 0)
             return Capability.Fail(Capability.EINVAL);
-        int rounded = (len + Memory.FrameSize - 1) & -Memory.FrameSize;
-        if (rounded <= 0 || start < UserAccess.UserPtrMin || rounded > UserAccess.UserPtrMax - start)
+        long rounded = (len + Memory.FrameSize - 1) & -(long)Memory.FrameSize;
+        long areaEnd = UserAccess.AreaEnd(start);     // below 1 GB or the high window (step 4.3)
+        if (rounded <= 0 || areaEnd == 0 || rounded > areaEnd - start)
             return Capability.Fail(Capability.EINVAL);
+        // the GC range is the runtime's (VMA.GcReserveStart): SYS_PROTECT and
+        // the LAL's mprotect alike
+        if (VMA.InGcReserve(start, start + rounded) != 0)
+            return Capability.Fail(Capability.EPERM);
         // (W^X policy): a page can never be both writable and
         // executable - the same policy LoadElfIntoAs already enforces at
         // ELF load time (every PF_W segment gets NoExecute there). Without

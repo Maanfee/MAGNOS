@@ -695,7 +695,7 @@ public static class EhMatrixTest
 
     // 300 throws, each through a finally in a callee and caught in the loop:
     // a stack (rsp) or EH-frame leak per iteration would show as a crash or
-    // a wrong sum (m12_ex_frames holds 64 frames).
+    // a wrong sum (a thread's TCB holds 1024 frames).
     private static int Case24(int n)
     {
         int sum = 0;

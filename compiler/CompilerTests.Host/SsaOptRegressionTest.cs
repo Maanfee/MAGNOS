@@ -3,7 +3,7 @@ namespace M12.CompilerTests;
 // Regression test for the SSA local-optimization pipeline (Dominators ->
 // SSA.PlacePhis/Rename -> ConstProp -> CopyProp -> ConstProp ->
 // StrengthReduction -> Cse -> DceLocals -> phi-strip, wired via
-// compiler/AOT/IR/SsaOptPipeline.cs).
+// compiler/M12.AOT/Common/IR/SsaOptPipeline.cs).
 // Exercises the shapes an audit of that pipeline found were load-bearing
 // before it was wired in: dead-store elimination staying correct, an
 // if/else reassignment forcing a real IRLocalPhi (and the phi-strip step

@@ -1,0 +1,29 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <!--**********************************************-->
+    <Copyright>Copyright (c) 2021-2027 Maanfee</Copyright>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <Optimize>True</Optimize>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  
+  <!-- Threading, Reflection and Bcl are the programs' only: M12.User compiles them, with the ABI
+       constants (abi/ThreadABI.inc) that this assembly does not have -->
+  <ItemGroup>
+    <Compile Remove="Threading\**;Reflection\**;Bcl\**" />
+    <None Include="Threading\**;Reflection\**;Bcl\**" />
+  </ItemGroup>
+
+  <!-- M12001: a foreach that narrows its element is a compile error (compiler/M12.Analyzers) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\compiler\M12.Analyzers\M12.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>

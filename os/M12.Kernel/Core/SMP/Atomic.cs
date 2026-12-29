@@ -1,12 +1,12 @@
 ﻿namespace M12.Kernel;
 
 /// <summary>
-/// Shared words for atomics (docs/EN/SmpPlan.md stage 2). The X64.Interlocked*
-/// intrinsics (x64.asm: lock cmpxchg / lock xadd / xchg - each a full
-/// barrier) work on a 32-bit address, so a word several CPUs change must
+/// Shared words for atomics (docs/EN/SmpPlan.md stage 2). Over
+/// X64 (lock cmpxchg / lock xadd / xchg, each a full barrier).
+/// This class holds 32-bit addresses, so a word several CPUs change must
 /// live in identity-mapped memory below 2 GB, not in a C# object: Words
 /// hands them out, zeroed, from frames kept for good (lock words, counters).
-/// A plain aligned 32/64-bit load or store is atomic on x86-64 and, under
+/// A plain aligned 32/64-bit load or store is atomic on x64 and, under
 /// its ordering (TSO), a store after the critical section is a release -
 /// Load / Store are those.
 /// </summary>
@@ -22,13 +22,13 @@ public static class Atomic
         int n = (bytes + 7) & ~7;
         if (n <= 0 || n > 4096)
             return 0;
-        int f = X64.SaveFlagsAndCli();
+        int f = M12.Arch.Common.X64.SaveFlagsAndCli();
         if (page == 0 || used + n > 4096)
         {
             long p = Memory.AllocFrame();
             if (p == 0 || p >= 0x7FFFF000L)
             {
-                X64.RestoreFlags(f);
+                M12.Arch.Common.X64.RestoreFlags(f);
                 return 0;
             }
             Memory.ZeroPage(p);
@@ -37,7 +37,7 @@ public static class Atomic
         }
         int a = (int)page + used;
         used = used + n;
-        X64.RestoreFlags(f);
+        M12.Arch.Common.X64.RestoreFlags(f);
         return a;
     }
 
@@ -59,39 +59,39 @@ public static class Atomic
     /// <summary>The old value; the word is value iff it was comparand.</summary>
     public static int CompareExchange(int addr, int value, int comparand)
     {
-        return X64.InterlockedCompareExchange(addr, value, comparand);
+        return M12.Arch.Common.X64.CompareExchange32(addr, value, comparand);
     }
 
     /// <summary>The old value.</summary>
     public static int Exchange(int addr, int value)
     {
-        return X64.InterlockedExchange(addr, value);
+        return M12.Arch.Common.X64.Exchange32(addr, value);
     }
 
     /// <summary>The new value.</summary>
     public static int Add(int addr, int value)
     {
-        return X64.InterlockedAdd(addr, value);
+        return M12.Arch.Common.X64.Add32(addr, value);
     }
 
     public static int Increment(int addr)
     {
-        return X64.InterlockedIncrement(addr);
+        return M12.Arch.Common.X64.Add32(addr, 1);
     }
 
     public static int Decrement(int addr)
     {
-        return X64.InterlockedDecrement(addr);
+        return M12.Arch.Common.X64.Add32(addr, -1);
     }
 
     public static long CompareExchange64(int addr, long value, long comparand)
     {
-        return X64.InterlockedCompareExchange64(addr, value, comparand);
+        return M12.Arch.Common.X64.CompareExchange64(addr, value, comparand);
     }
 
     public static long Add64(int addr, long value)
     {
-        return X64.InterlockedAdd64(addr, value);
+        return M12.Arch.Common.X64.Add64(addr, value);
     }
 
     /// <summary>PI_SPIN 0's first part: the intrinsics' results on one word

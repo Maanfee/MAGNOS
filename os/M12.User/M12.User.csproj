@@ -1,0 +1,88 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>annotations</Nullable>
+    <!--**********************************************-->
+    <OutputPath>..\..\bin</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <!-- the VFS server (Servers/VfsServer.cs + FS/VFS) uses pointers into its own memory -->
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <!--**********************************************-->
+    <Copyright>Copyright (c) 2012-2027 Maanfee</Copyright>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <Optimize>True</Optimize>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <!-- Shared compiler-correctness suites (CT.cs + the suites), which live in
+       compiler/CompilerTests.Host and are also built there (run on the host
+       CLR as the oracle). Program.cs/HostSink.cs are host-only (Console):
+       M12 supplies its own CT.Write/WriteNum in Tests/CompilerTestMain.cs. -->
+  <ItemGroup>
+    <Compile Include="..\..\compiler\CompilerTests.Host\*.cs" Exclude="..\..\compiler\CompilerTests.Host\Program.cs;..\..\compiler\CompilerTests.Host\HostSink.cs;..\..\compiler\CompilerTests.Host\LoaderElfTest.cs;..\..\compiler\CompilerTests.Host\LoaderConfigTest.cs" Link="CompilerTests\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- M12.CoreLib (lib/M12.CoreLib): M12's own Nullable<T> / Span<T> /
+       ReadOnlySpan<T>. Its SOURCE is compiled into this unit, not referenced
+       as an assembly: M12AOT compiles one assembly (M12.User.dll), and the
+       instantiator (compiler/M12.AOT/Common/Generics/GenericInstantiator.cs) binds
+       corlib's generic value types to these types in the unit's own
+       metadata - code in a referenced DLL would never reach M12. -->
+  <ItemGroup>
+    <Compile Include="..\..\lib\M12.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+    <!-- M12.Runtime.Gc, the garbage collector library's C# side (lib/M12.GC);
+         its code is X64/*.asm, built by build.sh -->
+    <Compile Include="..\..\lib\M12.GC\Gc.cs" Link="Gc\Gc.cs" />
+    <!-- System.Threading (C# roadmap phase 3): user programs only -->
+    <Compile Include="..\..\lib\M12.CoreLib\Threading\*.cs" Link="CoreLib\Threading\%(Filename)%(Extension)" />
+    <Compile Include="..\..\lib\M12.CoreLib\Threading\Tasks\*.cs" Link="CoreLib\Threading\Tasks\%(Filename)%(Extension)" />
+    <!-- the base class library (C# roadmap phase 4.1): M12.CoreLib.Bcl.X = System.X; user programs only -->
+    <Compile Include="..\..\lib\M12.CoreLib\Bcl\**\*.cs" Link="CoreLib\Bcl\%(RecursiveDir)%(Filename)%(Extension)" />
+    <!-- runtime reflection (C# roadmap 2.7): user programs only - not in the kernel -->
+    <Compile Include="..\..\lib\M12.CoreLib\Reflection\*.cs" Link="CoreLib\Reflection\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!--
+  <ItemGroup>
+    <None Update="echo.asm">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <Link>..\bin\asm\user\%(Filename)%(Extension)</Link>
+    </None>
+    <None Update="init.asm">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <Link>..\bin\asm\user\%(Filename)%(Extension)</Link>
+    </None>
+    <None Update="kb.asm">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <Link>..\bin\asm\user\%(Filename)%(Extension)</Link>
+    </None>
+    <None Update="logger.asm">
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <Link>..\bin\asm\user\%(Filename)%(Extension)</Link>
+    </None>
+  </ItemGroup>
+-->
+
+  <!-- The ABI contract (abi/*.inc) as generated C# constants: M12.Abi.* -->
+  <Import Project="..\..\abi\Abi.targets" />
+
+  <!-- ExternalTest: a library and the one it references (C# roadmap 4.2) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\compiler\ExternalLibs\M12.TestLibA\M12.TestLibA.csproj" />
+  </ItemGroup>
+
+  <!-- M12001: a foreach that narrows its element is a compile error (compiler/M12.Analyzers) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\compiler\M12.Analyzers\M12.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\compiler\M12.Compiler.Core\M12.Compiler.Core.csproj" />
+    <ProjectReference Include="..\M12.Arch.Common\M12.Arch.Common.csproj" />
+    <ProjectReference Include="..\M12.User.Sys\M12.User.Sys.csproj" />
+    <ProjectReference Include="..\M12.User.DDK\M12.User.DDK.csproj" />
+  </ItemGroup>
+
+</Project>

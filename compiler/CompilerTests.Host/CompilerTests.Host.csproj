@@ -7,21 +7,56 @@
        Usage, from the repo root:
          dotnet run (project: compiler/CompilerTests.Host) -->
   <PropertyGroup>
+    <!-- the oracle runs in the invariant culture, as Magnos does (no culture data there) -->
+    <InvariantGlobalization>true</InvariantGlobalization>
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>disable</Nullable>
+    <Nullable>annotations</Nullable>
     <!-- Same as the M12 projects: Roslyn folds the same patterns on both sides. -->
     <Optimize>True</Optimize>
+    <!-- the EFI loader's Loader.Main is not this program's entry -->
+    <NoWarn>$(NoWarn);CS7022</NoWarn>
     <!-- CompilerFeatureTest: stackalloc / sizeof / pointers -->
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
   </PropertyGroup>
 
-  <!-- ListTest: Platform.CoreLib.List<T> - the same source M12.Kernel and
-       M12.User compile (lib/Platform.CoreLib), run here on the CLR as the oracle. -->
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <Optimize>True</Optimize>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  
+  <!-- ListTest: M12.CoreLib.List<T> - the same source M12.Kernel and
+       M12.User compile (lib/M12.CoreLib), run here on the CLR as the oracle. -->
 
   <ItemGroup>
-    <Compile Include="..\..\lib\Platform.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+    <Compile Include="..\..\lib\M12.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- LoaderElfTest, LoaderConfigTest: the EFI loader's checks, the loader's own source
+       (Efi.Call does nothing here: only what needs no firmware is called) -->
+  <ItemGroup>
+    <Compile Include="..\..\os\M12.Boot\Loader\*.cs;..\..\os\M12.Boot\Uefi\*.cs;..\..\os\M12.Boot\X64\*.cs" Link="Boot\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- DriverRulesTest: Magnos's driver table; the rules themselves are M12.User.DDK's -->
+  <ItemGroup>
+    <Compile Include="..\..\os\M12.User\Drivers\SystemDrivers.cs" Link="Drivers\%(Filename)%(Extension)" />
+    <ProjectReference Include="..\..\os\M12.User.DDK\M12.User.DDK.csproj" />
+  </ItemGroup>
+  <Import Project="..\..\abi\Abi.targets" />
+
+  <!-- ExternalTest: a library and the one it references (C# roadmap 4.2) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\os\M12.Arch.Common\M12.Arch.Common.csproj" />
+    <ProjectReference Include="..\..\os\M12.Boot\M12.Boot.csproj" />
+    <ProjectReference Include="..\ExternalLibs\M12.TestLibA\M12.TestLibA.csproj" />
+  </ItemGroup>
+
+  <!-- M12001: a foreach that narrows its element is a compile error (compiler/M12.Analyzers) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\compiler\M12.Analyzers\M12.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\compiler\M12.Compiler.Core\M12.Compiler.Core.csproj" />
   </ItemGroup>
 
 </Project>

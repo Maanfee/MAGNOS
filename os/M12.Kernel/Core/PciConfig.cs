@@ -75,7 +75,7 @@ public static class PciConfig
         Terminal.WriteLine(", buses {0}-{1}, 4096 bytes a function", s, e);
     }
 
-    /// <summary>The boot framebuffer's pages (Platform.CoreLib.FbCache.Summary:
+    /// <summary>The boot framebuffer's pages (M12.CoreLib.FbCache.Summary:
     /// 0 none, 1 in the uncached PCI hole, 2 identity pages made uncached, 3
     /// every page RAM - WB everywhere, 4 past the identity map, 5 RAM and
     /// device pages - each its own type). SVC_BOOTINFO BOOTINFO_FB_CACHE.</summary>
@@ -112,24 +112,24 @@ public static class PciConfig
     /// Pat.FramebufferPageFlags).</summary>
     public static int PageIsRam(long page)
     {
-        return Platform.CoreLib.FbCache.PageRam(page, RamBases, RamLengths, RamCount);
+        return M12.CoreLib.FbCache.PageRam(page, RamBases, RamLengths, RamCount);
     }
 
     /// <summary>FbCache.HugePlan of the 2 MB page at h by this machine's map.</summary>
     public static int HugePlanAt(long h)
     {
-        return Platform.CoreLib.FbCache.HugePlan(h, RamBases, RamLengths, RamCount);
+        return M12.CoreLib.FbCache.HugePlan(h, RamBases, RamLengths, RamCount);
     }
 
-    // The framebuffer's pages each with its own type (third 2026-12-10 review:
-    // before, any RAM in its 2 MB identity pages made the WHOLE framebuffer WB,
+    // The framebuffer's pages each with its own type (else
+    // any RAM in its 2 MB identity pages makes the WHOLE framebuffer WB,
     // its device pages too). Per 4 KB page: RAM - WB everywhere; the device's -
     // the driver's mapping WC, the identity map UC: a 2 MB identity page without
     // RAM made UC (as the PCI hole is), one with RAM and device pages split into
     // 4 KB entries (Paging.SplitIdentity), one all RAM left WB.
     private static void FramebufferPages(long hole)
     {
-        FbCache = Platform.CoreLib.FbCache.None;
+        FbCache = M12.CoreLib.FbCache.None;
         SplitSelfTest = Paging.SplitIdentitySelfTest();
         SplitSynthTest = Paging.SplitSyntheticSelfTest();
         if (TextPage.Graphics == 0 || Multiboot.FbAddr == 0)
@@ -148,16 +148,16 @@ public static class PciConfig
         long s = fs & -huge;
         long e = (fe + huge - 1) & -huge;
         long idEnd = (long)Paging.IdentityMapPdptEntries << 30;
-        FbCache = Platform.CoreLib.FbCache.Summary(s, e, hole, FourGb, idEnd, FbRamPages, FbPages);
+        FbCache = M12.CoreLib.FbCache.Summary(s, e, hole, FourGb, idEnd, FbRamPages, FbPages);
         long h = s;
         while (h < e && h < idEnd)
         {
             if (h < hole || h + huge > FourGb)       // the PCI hole is UC already
             {
-                int plan = Platform.CoreLib.FbCache.HugePlan(h, RamBases, RamLengths, RamCount);
-                if (plan == Platform.CoreLib.FbCache.PlanUc)
+                int plan = M12.CoreLib.FbCache.HugePlan(h, RamBases, RamLengths, RamCount);
+                if (plan == M12.CoreLib.FbCache.PlanUc)
                     Paging.SetUncached(h, h + huge);
-                else if (plan == Platform.CoreLib.FbCache.PlanSplit)
+                else if (plan == M12.CoreLib.FbCache.PlanSplit)
                 {
                     if (Paging.SplitIdentity(h) != 0)
                         FbSplits = FbSplits + 1;
@@ -185,11 +185,11 @@ public static class PciConfig
     }
 
     // 1 iff [from, to) meets RAM: one of the memory map's available regions
-    // itself (second 2026-12-10 review: "below the highest RAM end" took a
+    // itself ("below the highest RAM end" took a
     // reserved gap between two RAM regions above 4 GiB - a 64-bit BAR - for RAM)
     private static int InRam(long from, long to)
     {
-        return Platform.CoreLib.FbCache.RamIn(from, to, RamBases, RamLengths, RamCount);
+        return M12.CoreLib.FbCache.RamIn(from, to, RamBases, RamLengths, RamCount);
     }
 
     /// <summary>A function's configuration space: 4096 bytes (ECAM), else 256.</summary>
@@ -233,8 +233,8 @@ public static class PciConfig
     private static int PortRead32(int bdf, int off)
     {
         int f = KLock.Acquire(KLock.Pci);
-        X64.OutL(AddrPort, Address(bdf, off));
-        int v = X64.InL(DataPort);
+        M12.Arch.Common.X64.OutL(AddrPort, Address(bdf, off));
+        int v = M12.Arch.Common.X64.InL(DataPort);
         KLock.Release(KLock.Pci, f);
         return v;
     }
@@ -291,13 +291,13 @@ public static class PciConfig
             return;
         }
         int f = KLock.Acquire(KLock.Pci);
-        X64.OutL(AddrPort, Address(bdf, off));
+        M12.Arch.Common.X64.OutL(AddrPort, Address(bdf, off));
         if (width == 4)
-            X64.OutL(DataPort, value);
+            M12.Arch.Common.X64.OutL(DataPort, value);
         else if (width == 2)
-            X64.OutW(DataPort + (off & 2), value & 0xFFFF);
+            M12.Arch.Common.X64.OutW(DataPort + (off & 2), value & 0xFFFF);
         else
-            X64.OutB(DataPort + (off & 3), value & 0xFF);
+            M12.Arch.Common.X64.OutB(DataPort + (off & 3), value & 0xFF);
         KLock.Release(KLock.Pci, f);
     }
 }

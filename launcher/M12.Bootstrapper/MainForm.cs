@@ -12,8 +12,7 @@ namespace M12.Bootstrapper
         private void Initializer()
         {
             InitializeComponent();
-            Icon = Program.AppIcon;             // the Magnos icon (the exe's: icon.ico) in the title bar
-
+            Icon = Program.AppIcon;         
             enviroment1.EnvChanged += OnEnvChanged;
             OnEnvChanged(enviroment1.Env);
         }
@@ -113,7 +112,7 @@ namespace M12.Bootstrapper
                 txtResult.AppendText($"Working Directory: {baseDirectory}{Environment.NewLine}");
                 txtResult.AppendText(new string('-', 50) + Environment.NewLine);
 
-                Process process = new Process();
+                Process process = new();
                 process.StartInfo.FileName = exePath;
                 process.StartInfo.Arguments = arguments;
                 process.StartInfo.WorkingDirectory = baseDirectory;
@@ -156,7 +155,7 @@ namespace M12.Bootstrapper
                     // its output with CTEST.ELF (-O1) byte for byte.
                     if (File.Exists(userDllPath))
                     {
-                        Process p0 = new Process();
+                        Process p0 = new();
                         p0.StartInfo.FileName = exePath;
                         p0.StartInfo.Arguments = "-O0 M12.User.dll -o asm/user_o0";
                         p0.StartInfo.WorkingDirectory = baseDirectory;
@@ -175,6 +174,38 @@ namespace M12.Bootstrapper
                         txtResult.AppendText($"{Environment.NewLine}-O0 pass (asm/user_o0, for CTEST0.ELF): exit {p0.ExitCode} {summary}");
                         if (p0.ExitCode != 0 || summary.Contains("hard failures: ") && !summary.Contains("hard failures: 0"))
                             txtResult.ForeColor = Color.Red;
+                    }
+
+                    // The EFI loader (os/M12.Boot -> \EFI\BOOT\BOOTX64.EFI):
+                    // its own target (firmware calls, no system calls) ->
+                    // asm/boot; build.sh links it to PE32+.
+                    string bootDllPath = Path.Combine(baseDirectory, "M12.Boot.dll");
+                    if (File.Exists(bootDllPath))
+                    {
+                        Process pb = new();
+                        pb.StartInfo.FileName = exePath;
+                        pb.StartInfo.Arguments = "--target magnos-efi M12.Boot.dll -o asm/boot";
+                        pb.StartInfo.WorkingDirectory = baseDirectory;
+                        pb.StartInfo.UseShellExecute = false;
+                        pb.StartInfo.CreateNoWindow = true;
+                        pb.StartInfo.RedirectStandardOutput = true;
+                        pb.StartInfo.RedirectStandardError = true;
+                        pb.Start();
+                        string outb = pb.StandardOutput.ReadToEnd();
+                        pb.StandardError.ReadToEnd();
+                        pb.WaitForExit();
+                        string summaryb = "";
+                        foreach (string line in outb.Split('\n'))
+                            if (line.StartsWith("Result:"))
+                                summaryb = line.Trim();
+                        txtResult.AppendText($"{Environment.NewLine}EFI loader (asm/boot, BOOTX64.EFI): exit {pb.ExitCode} {summaryb}");
+                        if (pb.ExitCode != 0 || !summaryb.Contains("Skipped 0"))
+                            txtResult.ForeColor = Color.Red;
+                    }
+                    else
+                    {
+                        txtResult.AppendText($"{Environment.NewLine}Error: M12.Boot.dll not found - no EFI loader (rebuild the solution)");
+                        txtResult.ForeColor = Color.Red;
                     }
                 }
                 else
@@ -214,6 +245,7 @@ namespace M12.Bootstrapper
                         return;
                     }
 
+                    await CopyUsbImage();       // before the run: the running system writes to disk.img
                     await WSLRun();
                 }
                 else
@@ -233,11 +265,22 @@ namespace M12.Bootstrapper
             }
         }
 
+        private void ImgeToUSB_Click(object sender, EventArgs e)
+        {
+            if (UsbImage.CheckImage(UsbImage.ImagePath) is string error)
+            {
+                MessageBox.Show(this, error, "Image to USB", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            using DialogWriteToUSB dialog = new();
+            dialog.ShowDialog(this);
+        }
+
         #region - Menu -
 
         private void optionsToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            WSLForm wSLForm = new WSLForm();
+            WSLForm wSLForm = new();
             wSLForm.ShowDialog();
         }
 
@@ -266,7 +309,7 @@ namespace M12.Bootstrapper
 
         #endregion
 
-        private Color ColorStatus(string str)
+        private static Color ColorStatus(string str)
         {
             return str switch
             {

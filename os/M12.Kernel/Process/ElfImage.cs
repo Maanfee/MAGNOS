@@ -28,7 +28,7 @@ public static class ElfImage
     /// <summary>Copy n bytes of the current address space's user memory at
     /// src into the image at file offset off (frames made on demand, zeroed).
     /// 0, or -1 (bad range / no memory / unreadable source).</summary>
-    public static int Put(int off, int src, int n)
+    public static int Put(int off, long src, int n)
     {
         if (off < 0 || n <= 0 || off > MaxBytes || n > MaxBytes - off)
             return -1;

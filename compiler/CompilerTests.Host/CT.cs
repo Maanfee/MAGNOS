@@ -42,6 +42,27 @@ public static partial class CT
         Write("\n");
     }
 
+    /// <summary>A text check: on a mismatch both texts are printed (the
+    /// formatting suites - a checksum alone does not show what differs).</summary>
+    public static bool SameText(string suite, int check, string expected, string actual)
+    {
+        if (actual != null && TextCode(expected) == TextCode(actual))
+            return true;
+        Failures = Failures + 1;
+        Write(suite);
+        Write(" FAIL [text] #");
+        WriteNum(check);
+        Write(" expected=\"");
+        Write(expected);
+        Write("\" actual=\"");
+        if (actual == null)
+            Write("(null)");
+        else
+            Write(actual);
+        Write("\"\n");
+        return false;
+    }
+
     /// <summary>Run every suite; prints one verdict line per suite and
     /// returns the number of suites that failed (0 = all pass).</summary>
     public static int RunAll()
@@ -50,6 +71,7 @@ public static partial class CT
         int failed = 0;
         failed = failed + Verdict("I64Test", I64Test.Run());
         failed = failed + Verdict("NarrowCastTest", NarrowCastTest.Run());
+        failed = failed + Verdict("NativeIntTest", NativeIntTest.Run());
         failed = failed + Verdict("AbiRegressionTest", AbiRegressionTest.Run());
         failed = failed + Verdict("SsaOptRegressionTest", SsaOptRegressionTest.Run());
         failed = failed + Verdict("ArithTest", ArithTest.Run());
@@ -64,6 +86,11 @@ public static partial class CT
         failed = failed + Verdict("IteratorTest", IteratorTest.Run());
         failed = failed + Verdict("ListTest", ListTest.Run());
         failed = failed + Verdict("IntMapTest", IntMapTest.Run());
+        failed = failed + Verdict("CSharpCompatibilityTests", CSharpCompatibilityTests.Run());
+        failed = failed + Verdict("ThreadingTest", ThreadingTest.Run());
+        failed = failed + Verdict("StringObjectTest", StringObjectTest.Run());
+        failed = failed + Verdict("BclTest", BclTest.Run());
+        failed = failed + Verdict("DriverRulesTest", DriverRulesTest.Run());
         return failed;
     }
 
@@ -80,12 +107,24 @@ public static partial class CT
         return 1;
     }
 
+    /// <summary>Progress of a long suite: where a crash came.</summary>
+    public static void Note(string s)
+    {
+        Write(s);
+    }
+
     static partial void Write(string s);
     static partial void WriteNum(int n);
 
-    /// <summary>A checksum of a string's characters (h = h * 31 + c, a non-ASCII
-    /// character counts as '?' - what M12's byte strings hold), so a suite can
-    /// compare ToString / Type.Name results on both sides.</summary>
+    /// <summary>A checksum of a string's characters (h = h * 31 + c), so a suite
+    /// can compare ToString / Type.Name results on both sides.</summary>
     public static int Text(string s) => TextCode(s);
-    private static partial int TextCode(string s);
+
+    private static int TextCode(string s)
+    {
+        int h = 0;
+        foreach (char c in s)
+            h = h * 31 + c;
+        return h;
+    }
 }

@@ -59,7 +59,7 @@ public static partial class Process
         int st = Table[p].State;
         if (st == STATE_EMPTY || st == STATE_DEAD)
             return;
-        int h = Signal.GetHandler(p, sig);
+        long h = Signal.GetHandler(p, sig);
         if (h == Signal.SIG_IGN || (p == INIT_PID && h == Signal.SIG_DFL))
             return;
         int t = p;

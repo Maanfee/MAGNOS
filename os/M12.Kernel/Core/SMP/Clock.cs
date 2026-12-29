@@ -1,4 +1,5 @@
 ﻿namespace M12.Kernel;
+using X64 = M12.Arch.Common.X64;
 
 /// <summary>
 /// The kernel's one clock (docs/EN/SmpPlan.md stage 4): the TSC, calibrated once
@@ -22,7 +23,8 @@ public static class Clock
     /// timer if the FADT names one (interrupts may be off).</summary>
     public static void Initialize()
     {
-        bootTsc = X64.ReadTsc();
+        bootTsc = M12.Arch.Common.X64.ReadTsc();
+        invariant = ReadInvariant();
         int port = ACPI.GetPmTimerPort();
         if (port == 0)
         {
@@ -54,6 +56,28 @@ public static class Clock
             source = SourcePmTimer;
         else
             tscPerMs = 0;
+    }
+
+    private static int invariant;
+
+    // CPUID 80000007h EDX bit 8: the TSC counts at one rate whatever the CPU's
+    // frequency and sleep states. The highest extended leaf (80000000h) is a
+    // negative int; a CPU without extended leaves answers something else.
+    private static int ReadInvariant()
+    {
+        int leaf = unchecked((int)0x80000007);
+        int max = X64.Cpuid(unchecked((int)0x80000000), 0, 0);
+        if (max >= 0 || max < leaf)
+            return 0;
+        return (X64.Cpuid(leaf, 0, 3) >> 8) & 1;
+    }
+
+    /// <summary>1 = the CPU promises a TSC of constant rate (PI_SMP 165). Not
+    /// needed to boot: a virtual machine does not report it unless asked to
+    /// (QEMU +invtsc). init says so on the console: the kernel prints nothing.</summary>
+    public static int IsInvariant()
+    {
+        return invariant;
     }
 
     // no PM timer: the rate the CPU reports - CPUID 0x15 (TSC / crystal ratio
@@ -111,7 +135,7 @@ public static class Clock
     // machine's stop, not a process's. Time limits on other processes (the RPC
     // alarms, DiskTimes) are in running time: after a stop every one of them was
     // up at once, and a chain of servers - each with more patience than the one
-    // below it - was restarted whole (2026-11-25). A process that is not run while
+    // below it - was restarted whole. A process that is not run while
     // others are gets nothing from this.
     public const int StallMs = 1000;
     private static long alive;               // NowMs of a recent tick (any CPU)

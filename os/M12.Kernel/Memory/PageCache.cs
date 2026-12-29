@@ -1,4 +1,5 @@
 namespace M12.Kernel;
+using X64 = M12.Arch.Common.X64;
 
 /// <summary>
 /// The page cache behind MAP_SHARED file mappings.
@@ -105,7 +106,7 @@ public static class PageCache
     // repeated, never issued or stale one changes nothing (found in review:
     // wbOut fell for any token naming the entry). A slot is reused only once
     // all its tokens are back (draining).
-    private static Platform.CoreLib.IntMap<int> liveTokens;
+    private static M12.CoreLib.IntMap<int> liveTokens;
     private static int nextToken = 1;          // tokens 1 .. int.MaxValue, each once
     private static int tokenRejects;
     private const int WbInFlightMax = 0x7FFF;
@@ -141,7 +142,7 @@ public static class PageCache
         wbOut = new int[Cap];
         draining = new int[Cap];
         keep = new int[Cap];
-        liveTokens = new Platform.CoreLib.IntMap<int>(64);
+        liveTokens = new M12.CoreLib.IntMap<int>(64);
         frameHead = new int[Buckets];
         frameNext = new int[Cap];
         keyHead = new int[Buckets];
@@ -268,19 +269,34 @@ public static class PageCache
         int[] fs = Process.GrowInts(freeStack, cap);
         if (fs == null)
             return 0;
-        ident = Process.GrowInts(ident, cap);
-        page = Process.GrowInts(page, cap);
-        frame = Process.GrowLongs(frame, cap);
-        dirty = Process.GrowInts(dirty, cap);
-        esize = Process.GrowLongs(esize, cap);
-        gen = Process.GrowLongs(gen, cap);
-        wbGen = Process.GrowLongs(wbGen, cap);
-        latestToken = Process.GrowInts(latestToken, cap);
-        wbOut = Process.GrowInts(wbOut, cap);
-        draining = Process.GrowInts(draining, cap);
-        keep = Process.GrowInts(keep, cap);
-        frameNext = Process.GrowInts(frameNext, cap);
-        keyNext = Process.GrowInts(keyNext, cap);
+        int[] nident = Process.GrowInts(ident, cap);
+        int[] npage = Process.GrowInts(page, cap);
+        long[] nframe = Process.GrowLongs(frame, cap);
+        int[] ndirty = Process.GrowInts(dirty, cap);
+        long[] nesize = Process.GrowLongs(esize, cap);
+        long[] ngen = Process.GrowLongs(gen, cap);
+        long[] nwbGen = Process.GrowLongs(wbGen, cap);
+        int[] nlatestToken = Process.GrowInts(latestToken, cap);
+        int[] nwbOut = Process.GrowInts(wbOut, cap);
+        int[] ndraining = Process.GrowInts(draining, cap);
+        int[] nkeep = Process.GrowInts(keep, cap);
+        int[] nframeNext = Process.GrowInts(frameNext, cap);
+        int[] nkeyNext = Process.GrowInts(keyNext, cap);
+        if (nident == null || npage == null || nframe == null || ndirty == null || nesize == null || ngen == null || nwbGen == null || nlatestToken == null || nwbOut == null || ndraining == null || nkeep == null || nframeNext == null || nkeyNext == null)
+            return 0;                       // no memory: every table as it was
+        ident = nident;
+        page = npage;
+        frame = nframe;
+        dirty = ndirty;
+        esize = nesize;
+        gen = ngen;
+        wbGen = nwbGen;
+        latestToken = nlatestToken;
+        wbOut = nwbOut;
+        draining = ndraining;
+        keep = nkeep;
+        frameNext = nframeNext;
+        keyNext = nkeyNext;
         freeStack = fs;
         int i = cap - 1;
         while (i >= Cap)
@@ -341,7 +357,7 @@ public static class PageCache
     /// pteFlags: the final protection (Present | User | NX | Writable).
     /// 0, or -1 if the cache is full (ENOMEM; the caller unmaps).
     /// </summary>
-    public static int Adopt(long cr3, int at, int len, long off, int id, int got, int pteFlags)
+    public static int Adopt(long cr3, long at, int len, long off, int id, int got, int pteFlags)
     {
         Ensure();
         int pages = (len + Memory.FrameSize - 1) / Memory.FrameSize;
@@ -369,7 +385,7 @@ public static class PageCache
         k = 0;
         while (k < pages)
         {
-            int va = at + k * Memory.FrameSize;
+            long va = at + k * Memory.FrameSize;
             long priv = AddressSpace.Translate(cr3, va);
             if (k >= inFile)
             {
@@ -427,7 +443,7 @@ public static class PageCache
     /// copy-on-write where the page may be written, its User and NX kept -
     /// and 1; else 0 and nothing changed (the server reads instead).
     /// </summary>
-    public static int MapCached(long cr3, int at, long off, int len, int id)
+    public static int MapCached(long cr3, long at, long off, int len, int id)
     {
         if (ident == null || id == 0 || len <= 0 || (off & 4095) != 0 || (at & 4095) != 0)
             return 0;
@@ -478,7 +494,7 @@ public static class PageCache
     /// mapping keeps it, copy-on-write - so the next mapping of it needs no
     /// read (MapCached). Best effort: no free entry, the page stays private.
     /// </summary>
-    public static void AdoptPrivate(long cr3, int at, int len, long off, int id, int got)
+    public static void AdoptPrivate(long cr3, long at, int len, long off, int id, int got)
     {
         if (id == 0 || got <= 0 || (off & 4095) != 0 || (at & 4095) != 0)
             return;
@@ -498,7 +514,7 @@ public static class PageCache
         int k = 0;
         while (k < pages)
         {
-            int va = at + k * Memory.FrameSize;
+            long va = at + k * Memory.FrameSize;
             int pg = (int)(off / Memory.FrameSize) + k;
             long phys = AddressSpace.Translate(cr3, va);
             if (phys == 0 || phys == zero || Find(id, pg) >= 0)
@@ -544,7 +560,7 @@ public static class PageCache
 
     // Adopt's pre-pass: how many of the first inFile pages need a new entry,
     // or -1 when such a page has no private frame to become it
-    private static int NewEntries(long cr3, int at, long off, int id, int inFile)
+    private static int NewEntries(long cr3, long at, long off, int id, int inFile)
     {
         int need = 0;
         int k = 0;
@@ -574,7 +590,7 @@ public static class PageCache
         long va = start & -(long)Memory.FrameSize;
         while (va < end)
         {
-            long pa = AddressSpace.PteAddr(cr3, (int)va);
+            long pa = AddressSpace.PteAddr(cr3, va);     // whole: a mapping above 128 GB (step 4.10)
             if (pa != 0)
             {
                 long pte = Memory.ReadU64(pa);
@@ -671,7 +687,7 @@ public static class PageCache
     /// write through a mapping meanwhile sets the PTE's Dirty bit again and
     /// is collected next time.
     /// </summary>
-    public static int WbNext(int only, int dst)
+    public static int WbNext(int only, long dst)
     {
         if (ident == null)
             return 0;
@@ -1055,7 +1071,7 @@ public static class PageCache
     /// (current address space) at file offset off of file id on disk -
     /// every cached page of the range gets them too, so a mapping sees the
     /// write and a later write-back does not undo it. 0 or -1 (fault).</summary>
-    public static int WriteThrough(int id, long off, int len, int buf)
+    public static int WriteThrough(int id, long off, int len, long buf)
     {
         if (ident == null || id == 0 || len <= 0)
             return 0;
@@ -1094,7 +1110,7 @@ public static class PageCache
     /// off into the client's buf - every cached page of the range replaces
     /// them with its frame, which is always the newest (a write through a
     /// mapping may not even be collected as dirty yet). 0 or -1.</summary>
-    public static int ReadOverlay(int id, long off, int n, int buf)
+    public static int ReadOverlay(int id, long off, int n, long buf)
     {
         if (ident == null || id == 0 || n <= 0)
             return 0;

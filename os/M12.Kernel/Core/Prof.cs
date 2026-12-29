@@ -76,7 +76,7 @@ public static class Prof
     {
         Make();
         if (pid >= 0 && pid < lpT0.Length)
-            lpT0[pid] = X64.ReadTsc();
+            lpT0[pid] = M12.Arch.Common.X64.ReadTsc();
     }
 
     public static void LpEnd(int pid, int nr)
@@ -84,7 +84,7 @@ public static class Prof
         Make();
         if (pid < 0 || pid >= lpT0.Length || lpT0[pid] == 0)
             return;
-        long d = X64.ReadTsc() - lpT0[pid];
+        long d = M12.Arch.Common.X64.ReadTsc() - lpT0[pid];
         lpT0[pid] = 0;
         if (nr >= 0 && nr < LpMax)
         {
@@ -111,13 +111,13 @@ public static class Prof
 
     public static long Now()
     {
-        return X64.ReadTsc();
+        return M12.Arch.Common.X64.ReadTsc();
     }
 
     /// <summary>Section k ran from t0 to now; returns now (the next section's t0).</summary>
     public static long Add(int k, long t0)
     {
-        long t = X64.ReadTsc();
+        long t = M12.Arch.Common.X64.ReadTsc();
         Make();
         if (k >= 0 && k < Count)
         {

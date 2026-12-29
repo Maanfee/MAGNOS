@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The Magnos EFI loader (\EFI\BOOT\BOOTX64.EFI): compiled by M12AOT (target
+       magnos-efi), linked to PE32+ by build/build.sh. Not a .NET
+       program: no runtime, no corlib types beyond what M12AOT maps itself.
+       Uefi/ and Loader/ are architecture-neutral; one architecture folder is
+       compiled (BootArch, default X64). There is no assembly source. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <Nullable>annotations</Nullable>
+    <!--**********************************************-->
+    <OutputPath>..\..\bin</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <!--**********************************************-->
+    <Copyright>Copyright (c) 2025-2027 Maanfee</Copyright>
+    <BootArch Condition="'$(BootArch)' == ''">X64</BootArch>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <Optimize>True</Optimize>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <!-- only the selected architecture's folder -->
+  <ItemGroup>
+    <Compile Remove="Arch\X64\**" Condition="'$(BootArch)' != 'X64'" />
+    <Compile Remove="Arch\ARM64\**" Condition="'$(BootArch)' != 'ARM64'" />
+  </ItemGroup>
+
+  <!-- M12001: a foreach that narrows its element is a compile error (compiler/M12.Analyzers) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\compiler\M12.Analyzers\M12.Analyzers.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="..\..\compiler\M12.Compiler.Core\M12.Compiler.Core.csproj" />
+    <ProjectReference Include="..\M12.Arch.Common\M12.Arch.Common.csproj" />
+  </ItemGroup>
+
+</Project>

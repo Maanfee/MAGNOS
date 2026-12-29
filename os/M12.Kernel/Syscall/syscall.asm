@@ -7,7 +7,8 @@ section .text
 
 %include "SyscallABI.inc"
 global syscall_stub
-extern m12_Syscall_Handle
+global syscall_stub_wide
+extern m12_Syscall_HandleEntry
 extern m12_SyscallLocal_Dispatch
 
 ; The syscall path in parts (Syscall/SyscallLocal.cs): Entry here, then by
@@ -44,11 +45,19 @@ extern m12_Bkl_Exit
 
 ; After 10 pushes:
 ; [rsp+0]=r11 ... [72]=rax [80]=RIP [88]=CS [96]=RFLAGS [104]=RSP [112]=SS
-syscall_stub:
-    test byte [rsp + 8], 3            ; int 0x80 comes from ring 3 (DPL 3) - checked anyway
-    jz .k_in
+;
+; One body for both doors (64-bit plan step 4.1): int 0x80 hands
+; Syscall.HandleEntry its arguments as ints sign-extended to 64 bits (what the
+; handlers always read), int 0x81 all 64 bits of rcx rdx rbx. Which arguments
+; a call takes whole is the kernel's to say (Syscall.WideArgs); any other one
+; must be an int's sign extension or the call is EFAULT, nothing done - never
+; cut (it was refused here, before the kernel, in step 2). The result goes
+; back as the whole rax.
+%macro SYSCALL_BODY 1
+    test byte [rsp + 8], 3            ; from ring 3 (DPL 3) - checked anyway
+    jz %%k_in
     swapgs
-.k_in:
+%%k_in:
     push rax
     push rbx
     push rcx
@@ -63,28 +72,47 @@ syscall_stub:
     ; LOCAL, TRY or SHARED (syscall_class above)
     mov eax, [rsp + 72]
     cmp eax, SYS_COUNT
-    jae .shared
+    jae %%shared
+%if %1
+    ; the LOCAL path takes ints: an argument with an upper half goes to the
+    ; shared one, where Syscall.Dispatch refuses it
+    movsxd rcx, dword [rsp + 56]
+    cmp rcx, [rsp + 56]
+    jne %%shared
+    movsxd rcx, dword [rsp + 48]
+    cmp rcx, [rsp + 48]
+    jne %%shared
+    movsxd rcx, dword [rsp + 64]
+    cmp rcx, [rsp + 64]
+    jne %%shared
+%endif
     lea rcx, [rel syscall_class]
     cmp byte [rcx + rax], 0
-    jne .local
-.shared:
+    jne %%local
+%%shared:
 
-    mov ecx, [rsp + 80]
-    mov edx, [rsp + 104]
+    mov rcx, [rsp + 80]                ; RIP whole (step 4.5: thread stacks above 4 GB)
+    mov rdx, [rsp + 104]               ; RSP whole
     mov r8d, [rsp + 96]
     mov r9, rsp
     call m12_Process_SaveFullContext
     call m12_Bkl_Enter
 
     mov ecx, [rsp + 72]
-    mov edx, [rsp + 56]
-    mov r8d, [rsp + 48]
-    mov r9d, [rsp + 64]
-    call m12_Syscall_Handle
-    mov [rsp + 72], eax
+%if %1
+    mov rdx, [rsp + 56]               ; int 0x81: arg1..3 whole
+    mov r8, [rsp + 48]
+    mov r9, [rsp + 64]
+%else
+    movsxd rdx, dword [rsp + 56]      ; int 0x80: arg1..3 as ints
+    movsxd r8, dword [rsp + 48]
+    movsxd r9, dword [rsp + 64]
+%endif
+    call m12_Syscall_HandleEntry
+    mov [rsp + 72], rax               ; the whole result
     call m12_Bkl_Exit
 
-.out:
+%%out:
     pop r11
     pop r10
     pop r9
@@ -96,21 +124,35 @@ syscall_stub:
     pop rbx
     pop rax
     test byte [rsp + 8], 3
-    jz .k_out
+    jz %%k_out
     swapgs
-.k_out:
+%%k_out:
     iretq
 
-.local:
+%%local:
     mov ecx, [rsp + 72]               ; the number
     mov edx, [rsp + 56]               ; arg1..3 as Syscall.Handle gets them
     mov r8d, [rsp + 48]
     mov r9d, [rsp + 64]
     call m12_SyscallLocal_Dispatch
     cmp eax, SYSCALL_NOT_LOCAL
-    je .shared                        ; TRY: left to the shared path (the stack is as it was)
-    mov [rsp + 72], eax
-    jmp .out
+    je %%shared                       ; TRY: left to the shared path (the stack is as it was)
+    movsxd rax, eax
+    mov [rsp + 72], rax
+    jmp %%out
+%endmacro
+
+syscall_stub:
+    SYSCALL_BODY 0
+
+; ============================================================
+; int 0x81 - NATIVE_WIDE (SyscallABI.inc): the native calls with their three
+; arguments in 64 bits (rcx rdx rbx). Same frame, same path as int 0x80; the
+; kernel takes whole the arguments a call is ready for (Syscall.WideArgs) and
+; refuses any other one that is not an int's sign extension with EFAULT.
+; ============================================================
+syscall_stub_wide:
+    SYSCALL_BODY 1
 
 ; ============================================================
 ; LAL (docs/EN/AbiTarget.md): the `syscall` instruction.
@@ -155,8 +197,8 @@ m12_syscall_entry64:
     push r11
     ; [rsp+0]=r11 +8=r10 +16=r9 +24=r8 +32=rdi +40=rsi +48=rdx +56=rcx
     ; +64=rbx +72=rax +80=RIP +88=CS +96=RFLAGS +104=RSP +112=SS
-    mov ecx, [rsp + 80]
-    mov edx, [rsp + 104]
+    mov rcx, [rsp + 80]                ; RIP whole (step 4.5: thread stacks above 4 GB)
+    mov rdx, [rsp + 104]               ; RSP whole
     mov r8d, [rsp + 96]
     mov r9, rsp
     call m12_Process_SaveFullContext

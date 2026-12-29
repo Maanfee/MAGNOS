@@ -56,7 +56,7 @@ public static partial class Process
         int self = GetCurrentId();
         if (self < 0)
             return Capability.Fail(Capability.EINVAL);
-        if (newsp < 0 || newsp > UserAccess.UserPtrMax)
+        if (newsp < 0 || newsp >= AddressSpace.HighEnd)
             return Capability.Fail(Capability.EINVAL);
         int lk = ElfLoadLock();
         int c = VforkLocked(self, newsp);

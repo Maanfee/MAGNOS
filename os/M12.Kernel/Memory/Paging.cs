@@ -1,4 +1,5 @@
 ﻿namespace M12.Kernel;
+using X64 = M12.Arch.Common.X64;
 
 /// <summary>
 /// Page tables 4KB + MapPage / UnmapPage + demand paging.
@@ -7,6 +8,8 @@
 /// </summary>
 public static class Paging
 {
+    public const int CR0_WP = 1 << 16;     // CR0: ring 0 obeys read-only pages too
+
     public const int Present = 1;
     public const int Writable = 2;
     public const int User = 4;
@@ -113,17 +116,12 @@ public static class Paging
         Terminal.WriteLine("Paging: 4K map/unmap + demand region ready");
     }
 
-    public static int GetFaultAddress()
-    {
-        return X64.ReadCR2();
-    }
-
     /// <summary>
     /// Maps virt -> phys with flags. Splits a huge page if needed.
     /// Output: 0 = success, -1 = failure (missing PML4/PDPT or page-table
     /// allocation failed) — the caller must free the pre-allocated frame itself.
     /// </summary>
-    public static int MapPage(int virt, long phys, int flags)
+    public static int MapPage(long virt, long phys, int flags)
     {
         return MapPageIn(X64.ReadCR3(), virt, phys, flags);
     }
@@ -145,18 +143,39 @@ public static class Paging
         return sharedPtRefusals;
     }
 
+    /// <summary>A PDPT entry of the high window (AddressSpace.HighBase..HighEnd,
+    /// 64-bit plan step 4.3) is the space's own: its PD is made the first time
+    /// a page is mapped there (zeroed, User - the PTEs decide), and freed with
+    /// the space (AddressSpace.Free walks every PDPT entry). Returns the new
+    /// entry, or 0: not the high window (no PD is ever made elsewhere - the
+    /// GBs below come from AddressSpace.Create) or no frame.</summary>
+    private static long HighPd(long pdpteAddr, long virt)
+    {
+        if (virt < AddressSpace.HighBase || virt >= AddressSpace.HighEnd)
+            return 0;
+        long pd = Memory.AllocFrame();
+        if (pd == 0)
+            return 0;
+        Memory.ZeroPage(pd);
+        long e = pd | Present | Writable | User;
+        Memory.WriteU64(pdpteAddr, e);
+        return e;
+    }
+
     /// <summary>The page table (physical) holding virt's entry in the
     /// address space cr3, made if missing - MapPageIn's PDE step alone (a
     /// huge PDE is split, a user mapping gets User on the PDE). 0 = no
     /// table and none could be made (or it is shared: no user page there).
     /// For a caller that writes many entries of one table itself
     /// (AddressSpace.CloneRange: one walk a 2 MB piece, not one a page).</summary>
-    public static long PtIn(long cr3, int virt, int user)
+    public static long PtIn(long cr3, long virt, int user)
     {
         long pml4e = Memory.ReadU64(cr3);
         if ((pml4e & Present) == 0)
             return 0;
         long pdpte = Memory.ReadU64((pml4e & PhysMask) + ((virt >> 30) & 511) * 8);
+        if ((pdpte & Present) == 0)
+            pdpte = HighPd((pml4e & PhysMask) + ((virt >> 30) & 511) * 8, virt);
         if ((pdpte & Present) == 0)
             return 0;
         long pd = pdpte & PhysMask;
@@ -165,7 +184,7 @@ public static class Paging
             sharedPtRefusals = sharedPtRefusals + 1;   // the kernel's shared PD: never written through a space
             return 0;
         }
-        int pdIndex = (virt >> 21) & 511;
+        long pdIndex = (virt >> 21) & 511;
         long pde = Memory.ReadU64(pd + pdIndex * 8);
         int pdeFlags = Present | Writable;
         if (user != 0)
@@ -173,7 +192,7 @@ public static class Paging
         long pt;
         if ((pde & Present) != 0 && (pde & Huge) != 0)
         {
-            pt = SplitHugePage(pd, pdIndex, pde);
+            pt = SplitHugePage(pd, (int)pdIndex, pde);
             if (pt == 0)
                 return 0;
             Memory.WriteU64(pd + pdIndex * 8, pt | (long)pdeFlags);
@@ -209,7 +228,7 @@ public static class Paging
     /// not-present entry is never cached. Returns end, or the page where no
     /// table could be had (MappedByRange: the pages mapped before it). Used
     /// for the heap's zero-frame pages (Process.Sbrk).</summary>
-    public static int MapRangeTo(long cr3, int start, int end, long phys, int flags)
+    public static long MapRangeTo(long cr3, long start, long end, long phys, int flags)
     {
         MappedByRange = 0;
         flags = flags | Present;
@@ -217,13 +236,13 @@ public static class Paging
         if ((flags & NoExecute) != 0)
             entry = entry | NxBit;
         int user = (flags & User) != 0 ? 1 : 0;
-        int page = start & -4096;
+        long page = start & -4096;
         while (page < end)
         {
             long pt = PtIn(cr3, page, user);
             if (pt == 0)
                 return page;
-            int stop = (page & -0x200000) + 0x200000;
+            long stop = (page & -0x200000) + 0x200000;
             if (stop > end || stop <= 0)
                 stop = end;
             while (page < stop)
@@ -247,7 +266,7 @@ public static class Paging
     /// Another CPU running cr3 drops an old entry (TLBShootdown); this
     /// one holds none of a space it does not run (no PCID, no global
     /// user pages: the switch away flushed them).</summary>
-    public static int MapPageIn(long cr3, int virt, long phys, int flags)
+    public static int MapPageIn(long cr3, long virt, long phys, int flags)
     {
         virt = virt & -4096;
         phys = phys & PhysMask;
@@ -259,8 +278,10 @@ public static class Paging
             return -1;
         long pdpt = pml4e & PhysMask;
 
-        int pdptIndex = (virt >> 30) & 511;   // 1GB window
+        long pdptIndex = (virt >> 30) & 511;   // 1GB window
         long pdpte = Memory.ReadU64(pdpt + pdptIndex * 8);
+        if ((pdpte & Present) == 0)
+            pdpte = HighPd(pdpt + pdptIndex * 8, virt);
         if ((pdpte & Present) == 0)
             return -1;
         long pd = pdpte & PhysMask;
@@ -272,7 +293,7 @@ public static class Paging
             return -1;
         }
 
-        int pdIndex = (virt >> 21) & 511;     // 2MB window
+        long pdIndex = (virt >> 21) & 511;     // 2MB window
         long pde = Memory.ReadU64(pd + pdIndex * 8);
 
         long pt;
@@ -283,7 +304,7 @@ public static class Paging
         if ((pde & Present) != 0 && (pde & Huge) != 0)
         {
             // Split 2MB huge page into 512 PTEs
-            pt = SplitHugePage(pd, pdIndex, pde);
+            pt = SplitHugePage(pd, (int)pdIndex, pde);
             if (pt == 0)
                 return -1;
             // SplitHugePage wrote PDE without User — fix for Ring3 walks
@@ -318,7 +339,7 @@ public static class Paging
             Memory.WriteU64(pd + pdIndex * 8, pt | (long)pdeFlags);
         }
 
-        int ptIndex = (virt >> 12) & 511;
+        long ptIndex = (virt >> 12) & 511;
         // (W^X): NoExecute (see its own doc comment above) is a
         // software marker, not a real PTE bit - strip it out of what
         // actually gets OR'd with phys, and translate it into the real NX
@@ -328,6 +349,20 @@ public static class Paging
         if ((flags & NoExecute) != 0)
             entry = entry | NxBit;
         long was = Memory.ReadU64(pt + ptIndex * 8);
+        // Another frame in place of one that may be in a TLB (a copy-on-write
+        // break): the old entry gone from every CPU first, then the new one, as
+        // Linux (wp_page_copy). Written over it, a CPU that walked the tables
+        // wrote to the new frame while one not shot down yet still read the old:
+        // a thread saw a count another had published and not the data written
+        // before it (`test threads` 142). A CPU that faults in between
+        // waits for the kernel lock and finds the new entry (AllowsUserAccess).
+        if ((was & Present) != 0 && (was & PhysMask) != phys)
+        {
+            Memory.WriteU64(pt + ptIndex * 8, 0);
+            Memory.Invlpg(virt);
+            TLBShootdown.Page(cr3, virt);
+            was = 0;
+        }
         Memory.WriteU64(pt + ptIndex * 8, entry);
         Memory.Invlpg(virt);
         if ((was & Present) != 0)
@@ -338,13 +373,13 @@ public static class Paging
     /// <summary>
     /// Removes the mapping (turns off Present).
     /// </summary>
-    public static void UnmapPage(int virt)
+    public static void UnmapPage(long virt)
     {
         UnmapPageIn(X64.ReadCR3(), virt);
     }
 
     /// <summary>UnmapPage in the address space cr3 (see MapPageIn).</summary>
-    public static void UnmapPageIn(long cr3, int virt)
+    public static void UnmapPageIn(long cr3, long virt)
     {
         virt = virt & -4096;
 
@@ -353,13 +388,13 @@ public static class Paging
             return;
         long pdpt = pml4e & PhysMask;
 
-        int pdptIndex = (virt >> 30) & 511;
+        long pdptIndex = (virt >> 30) & 511;
         long pdpte = Memory.ReadU64(pdpt + pdptIndex * 8);
         if ((pdpte & Present) == 0)
             return;
         long pd = pdpte & PhysMask;
 
-        int pdIndex = (virt >> 21) & 511;
+        long pdIndex = (virt >> 21) & 511;
         long pde = Memory.ReadU64(pd + pdIndex * 8);
         if ((pde & Present) == 0)
             return;
@@ -367,10 +402,10 @@ public static class Paging
         if ((pde & Huge) != 0)
         {
             // To unmap one page from a huge page, it must first be split
-            long pt = SplitHugePage(pd, pdIndex, pde);
+            long pt = SplitHugePage(pd, (int)pdIndex, pde);
             if (pt == 0)
                 return;
-            int ptIndex = (virt >> 12) & 511;
+            long ptIndex = (virt >> 12) & 511;
             Memory.WriteU64(pt + ptIndex * 8, 0);
             Memory.Invlpg(virt);
             TLBShootdown.Page(cr3, virt);
@@ -378,7 +413,7 @@ public static class Paging
         }
 
         long pt2 = pde & PhysMask;
-        int ptIdx = (virt >> 12) & 511;
+        long ptIdx = (virt >> 12) & 511;
         long was = Memory.ReadU64(pt2 + ptIdx * 8);
         Memory.WriteU64(pt2 + ptIdx * 8, 0);
         Memory.Invlpg(virt);
@@ -389,15 +424,23 @@ public static class Paging
     /// <summary>
     /// Page Fault handler - called from isr.asm. inUaccess = 1 for a ring-0
     /// fault inside the user-access routines (x64.asm, UserCopy).
+    /// cr2: the whole fault address (isr.asm FAULT_ADDRESS).
     /// Output: 0 = handled (retry the instruction), 1 = fatal (panic),
     /// 2 = kill the ring-3 process, 3 = user-access fault: resume at
     /// m12_uaccess_fixup (the copy returns -1, the syscall EFAULT).
     /// </summary>
-    public static int HandleFault(int cr2, int errorCode, int inUaccess)
+    public static int HandleFault(long cr2, int errorCode, int inUaccess)
     {
         Bkl.HoldForEntry(3);                    // `test bkltop`: a page fault
         // Bit 2 is U/S: 1 means the fault originated in Ring 3.
         int fromUser = (errorCode & 4) != 0 ? 1 : 0;
+
+        // Past what the walkers can name (AddressSpace.WalkLimit): in nobody's
+        // memory - walked, it would be taken for the page 512 GB lower. Ring 3
+        // dies of it; ring 0 (a uaccess copy's kernel operand, any other access)
+        // is a kernel bug.
+        if (cr2 < 0 || cr2 >= AddressSpace.WalkLimit)
+            return fromUser != 0 ? 2 : 1;
 
         if (fromUser != 0)
         {
@@ -410,12 +453,13 @@ public static class Paging
             // "don't let Ring-3 touch it" guard this replaces) still falls
             // through to the kill return below unchanged. Safe against
             // reentrancy/preemption mid-resolve: #PF is an interrupt gate
-            // (IF cleared for the whole handler, see idt.asm) and this
-            // kernel is single-core - nothing in this branch may itself
-            // enable interrupts or block.
+            // (IF cleared for the whole handler, see idt.asm) and isr.asm
+            // has taken the big kernel lock (another CPU's fault on the same
+            // page waits: AllowsUserAccess below) - nothing in this branch
+            // may itself enable interrupts or block.
             if ((errorCode & 3) == 3)
             {
-                int faultVirt = cr2 & -4096;
+                long faultVirt = cr2 & -4096;
                 long pt0 = Prof.Now();
                 if (IsCowPage(faultVirt) != 0 && ResolveCowPage(faultVirt) != 0)
                 {
@@ -449,7 +493,7 @@ public static class Paging
                 return 1;
             if ((errorCode & 3) == 3)
             {
-                int uVirt = cr2 & -4096;
+                long uVirt = cr2 & -4096;
                 if (IsCowPage(uVirt) != 0 && ResolveCowPage(uVirt) != 0)
                 {
                     VMA.CheckCowFault(Process.MemOf(Process.GetCurrentId()), uVirt);
@@ -479,7 +523,7 @@ public static class Paging
         if (cr2 < DemandStart || cr2 >= DemandEnd)
             return 1;
 
-        int virt = cr2 & -4096;
+        long virt = cr2 & -4096;
         long phys = Memory.AllocFrame();
         if (phys == 0)
             return 1;
@@ -502,7 +546,7 @@ public static class Paging
     /// user window from the kernel's huge-page clone), but this is cheap
     /// to guard and expensive to debug if skipped.
     /// </summary>
-    private static long ReadCurrentPte(int virt)
+    private static long ReadCurrentPte(long virt)
     {
         long cr3 = X64.ReadCR3();
         long pml4e = Memory.ReadU64(cr3);
@@ -528,7 +572,7 @@ public static class Paging
     /// thread of the process, on another CPU, resolved the same
     /// copy-on-write page first, or mapped it) or this CPU's TLB still
     /// held the old entry. A reserved-bit fault (bit3) never is.</summary>
-    public static int AllowsUserAccess(int virt, int errorCode)
+    public static int AllowsUserAccess(long virt, int errorCode)
     {
         if ((errorCode & 8) != 0)
             return 0;
@@ -564,7 +608,7 @@ public static class Paging
     /// <summary>True iff virt's current page is Present, not already
     /// Writable, and carries the Cow marker - i.e. a legitimate
     /// copy-on-write page, not a genuine read-only mapping.</summary>
-    public static int IsCowPage(int virt)
+    public static int IsCowPage(long virt)
     {
         long pte = ReadCurrentPte(virt & -4096);
         if (pte == 0)
@@ -581,7 +625,7 @@ public static class Paging
     /// original), releases this page's reference to the old shared frame.
     /// Returns 0 only on allocation/mapping failure (ENOMEM-equivalent).
     /// </summary>
-    public static int ResolveCowPage(int virt)
+    public static int ResolveCowPage(long virt)
     {
         virt = virt & -4096;
         long pte = ReadCurrentPte(virt);
@@ -630,12 +674,12 @@ public static class Paging
     /// AddressSpace.IsUserRangeMapped's page-walk shape.
     /// Caller (UserAccess) has already overflow-checked ptr/len.
     /// </summary>
-    public static int ResolveCowRange(int ptr, int len)
+    public static int ResolveCowRange(long ptr, int len)
     {
         if (len <= 0)
             return 1;
-        int page = ptr & -Memory.FrameSize;
-        int end = ptr + len;
+        long page = ptr & -Memory.FrameSize;
+        long end = ptr + len;
         int resolved = 0;
         while (page < end)
         {
@@ -714,8 +758,8 @@ public static class Paging
     /// <summary>The identity map's 2 MB page at h (2 MB aligned) as 512 4 KB
     /// entries, each its own memory type: WB if PciConfig.PageIsRam (the
     /// memory map's RAM), else UC (PCD | PWT) - the framebuffer's 2 MB pages
-    /// that hold RAM and device memory both (PciConfig.FramebufferPages; third
-    /// 2026-12-10 review). Boot only, as SetUncached: before any address space
+    /// that hold RAM and device memory both (PciConfig.FramebufferPages).
+    /// Boot only, as SetUncached: before any address space
     /// shares these tables and before the APs run on them. 1, or 0 (not a
     /// huge page, no frame for the table).</summary>
     public static int SplitIdentity(long h)
@@ -755,7 +799,7 @@ public static class Paging
         {
             long p = h + (long)i * PageSize;
             long f = keep;
-            if (Platform.CoreLib.FbCache.PageRam(p, bases, lengths, n) == 0)
+            if (M12.CoreLib.FbCache.PageRam(p, bases, lengths, n) == 0)
                 f = f | CacheDisable | WriteThrough;
             Memory.WriteU64(pt + i * 8, p | f);
             i = i + 1;
@@ -773,15 +817,15 @@ public static class Paging
     {
         long h = 0;
         long idEnd = (long)IdentityMapPdptEntries << 30;
-        while (h < idEnd && PciConfig.HugePlanAt(h) != Platform.CoreLib.FbCache.PlanSplit)
+        while (h < idEnd && PciConfig.HugePlanAt(h) != M12.CoreLib.FbCache.PlanSplit)
             h = h + HugeSize;
         if (h >= idEnd)
             return 0xFF;
         return SplitCheck(h, PciConfig.RamBases, PciConfig.RamLengths, PciConfig.RamCount, -1);
     }
 
-    /// <summary>SplitTyped on a made-up memory map, on every machine (fourth
-    /// 2026-12-10 review: a map with no mixed 2 MB page left the split
+    /// <summary>SplitTyped on a made-up memory map, on every machine
+    /// (a map with no mixed 2 MB page leaves the split
     /// untested): a framebuffer-like 2 MB page at 2 GiB that is RAM for its
     /// first 1 MB and for one lone page at +1.5 MB, the rest device memory -
     /// 257 RAM pages WB, 255 UC (SplitCheck). Also FbCache.HugePlan must call
@@ -792,7 +836,7 @@ public static class Paging
         long h = 0x80000000L;
         long[] b = new long[] { 0, h + 0x180000L, 0x100000000L };
         long[] l = new long[] { h + 0x100000L, PageSize, 0x40000000L };
-        if (Platform.CoreLib.FbCache.HugePlan(h, b, l, 3) != Platform.CoreLib.FbCache.PlanSplit)
+        if (M12.CoreLib.FbCache.HugePlan(h, b, l, 3) != M12.CoreLib.FbCache.PlanSplit)
             return 10;
         return SplitCheck(h, b, l, 3, 257);
     }
@@ -823,7 +867,7 @@ public static class Paging
         {
             long p = h + (long)i * PageSize;
             long pte = Memory.ReadU64(pt + i * 8);
-            int isRam = Platform.CoreLib.FbCache.PageRam(p, bases, lengths, n);
+            int isRam = M12.CoreLib.FbCache.PageRam(p, bases, lengths, n);
             if ((pte & PhysMask) != p)
                 r = 4;
             else if ((pte & (Present | Writable)) != (Present | Writable) || (pte & NxBit) == 0 || (pte & Huge) != 0)
@@ -895,7 +939,7 @@ public static class Paging
     /// Set User bit on the mapping that covers virt (huge PDE or 4K PTE).
     /// Used so registered user entry points and stacks are reachable from Ring 3.
     /// </summary>
-    public static void MakeUserAccessible(int virt)
+    public static void MakeUserAccessible(long virt)
     {
         virt = virt & -4096;
         long cr3 = X64.ReadCR3();
@@ -903,12 +947,12 @@ public static class Paging
         if ((pml4e & Present) == 0)
             return;
         long pdpt = pml4e & PhysMask;
-        int pdptIndex = (virt >> 30) & 511;
+        long pdptIndex = (virt >> 30) & 511;
         long pdpte = Memory.ReadU64(pdpt + pdptIndex * 8);
         if ((pdpte & Present) == 0)
             return;
         long pd = pdpte & PhysMask;
-        int pdIndex = (virt >> 21) & 511;
+        long pdIndex = (virt >> 21) & 511;
         long pde = Memory.ReadU64(pd + pdIndex * 8);
         if ((pde & Present) == 0)
             return;
@@ -922,7 +966,7 @@ public static class Paging
         }
 
         long pt = pde & PhysMask;
-        int ptIndex = (virt >> 12) & 511;
+        long ptIndex = (virt >> 12) & 511;
         long pte = Memory.ReadU64(pt + ptIndex * 8);
         if ((pte & Present) == 0)
             return;
@@ -966,7 +1010,7 @@ public static class Paging
         long pdpt = pml4e & PhysMask;
         bad = bad + Memory.VerifyLiveFrame("PDPT frame", pdpt);
         int pi = 0;
-        while (pi < IdentityMapPdptEntries)
+        while (pi < 512)                          // the high window's entries too (step 4.3)
         {
             long pdpte = Memory.ReadU64(pdpt + pi * 8L);
             if ((pdpte & Present) != 0)
@@ -1012,11 +1056,9 @@ public static class Paging
             if ((pte & Present) != 0 && (pte & User) != 0)
             {
                 long phys = pte & PhysMask;
-                if (pdptIdx != 0)
-                    bad = bad + Memory.VerifyFail("user page above 1GB", pdptIdx, pdIdx);
-                else
                 {
-                    int virt = (pdIdx << 21) | (ti << 12);
+                    // the whole address: the high window's pages are past 1 GB (step 4.3)
+                    long virt = ((long)pdptIdx << 30) | ((long)pdIdx << 21) | ((long)ti << 12);
                     if (IsUserWindow(virt) == 0)
                         bad = bad + Memory.VerifyFail("user page outside user windows", virt, phys);
                     // Device memory (VMA.MapDevice - the framebuffer, the
@@ -1051,15 +1093,17 @@ public static class Paging
     }
 
     // Inside one of the windows a process may map user pages in.
-    private static int IsUserWindow(int virt)
+    private static int IsUserWindow(long virt)
     {
-        if (virt >= AddressSpace.UserImageBase && virt < AddressSpace.HeapBase + AddressSpace.HeapMaxSize)
-            return 1; // image + heap (contiguous)
+        if (virt >= AddressSpace.UserImageBase && virt < AddressSpace.LowUserEnd)
+            return 1; // the image window and the rest of the low one (the heap is in the high window)
         if (virt >= AddressSpace.UserStackBase
             && virt < AddressSpace.UserStackEnd)
             return 1;
-        if (virt >= AddressSpace.ShmBase && virt < AddressSpace.MmapWindowEnd)
-            return 1; // SHM window, then mmap window (which starts with the signal pages)
+        if (virt >= AddressSpace.MmapBase && virt < AddressSpace.MmapWindowEnd)
+            return 1; // the low mmap window (which starts with the signal pages)
+        if (virt >= AddressSpace.HighBase && virt < AddressSpace.HighEnd)
+            return 1; // the high window (step 4.3) - the SHM window too
         return 0;
     }
 }

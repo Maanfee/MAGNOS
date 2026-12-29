@@ -60,6 +60,7 @@
             BuildRun = new ToolStripButton();
             toolStripSeparator5 = new ToolStripSeparator();
             toolStripButton6 = new ToolStripButton();
+            ImgeToUSB = new ToolStripButton();
             menuStrip.SuspendLayout();
             toolStrip.SuspendLayout();
             statusStrip.SuspendLayout();
@@ -323,7 +324,7 @@
             // toolStrip1
             // 
             toolStrip1.Enabled = false;
-            toolStrip1.Items.AddRange(new ToolStripItem[] { DeleteBin, Compile, toolStripSeparator4, CopyToWSL, BuildRun, toolStripSeparator5, toolStripButton6 });
+            toolStrip1.Items.AddRange(new ToolStripItem[] { DeleteBin, Compile, toolStripSeparator4, CopyToWSL, BuildRun, toolStripSeparator5, ImgeToUSB, toolStripButton6 });
             toolStrip1.Location = new Point(0, 24);
             toolStrip1.Name = "toolStrip1";
             toolStrip1.Size = new Size(696, 25);
@@ -388,6 +389,16 @@
             toolStripButton6.Name = "toolStripButton6";
             toolStripButton6.Size = new Size(23, 22);
             toolStripButton6.Text = "Help";
+            // 
+            // ImgeToUSB
+            // 
+            ImgeToUSB.DisplayStyle = ToolStripItemDisplayStyle.Image;
+            ImgeToUSB.Image = (Image)resources.GetObject("ImgeToUSB.Image");
+            ImgeToUSB.ImageTransparentColor = Color.Black;
+            ImgeToUSB.Name = "ImgeToUSB";
+            ImgeToUSB.Size = new Size(23, 22);
+            ImgeToUSB.Text = "Image to USB";
+            ImgeToUSB.Click += ImgeToUSB_Click;
             // 
             // MainForm
             // 
@@ -468,6 +479,7 @@
         private TabPage tabPage1;
         private Enviroment enviroment1;
         private Architecture architecture1;
+        private ToolStripButton ImgeToUSB;
     }
 }
 

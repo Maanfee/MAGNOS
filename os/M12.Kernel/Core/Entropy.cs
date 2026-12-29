@@ -76,7 +76,7 @@ public static class Entropy
         rctLast = -1;
         Mix(wallClock);
         Mix(Clock.NowMs());
-        hw = VerifyHardware(X64.CpuFeatures());
+        hw = VerifyHardware(CpuFeatures());
         // boot collection: jitter samples until 256 bits are credited (or a
         // generous bound - a TSC with no jitter at all never gets there)
         int n = 0;
@@ -135,12 +135,45 @@ public static class Entropy
         return 0;
     }
 
+    /// <summary>bit 0 = RDRAND (CPUID 1, ECX[30]), bit 1 = RDSEED (CPUID 7, EBX[18]).</summary>
+    private static int CpuFeatures()
+    {
+        int f = (M12.Arch.Common.X64.Cpuid(1, 0, 2) >> 30) & 1;
+        if (M12.Arch.Common.X64.Cpuid(0, 0, 0) >= 7)
+            f |= ((M12.Arch.Common.X64.Cpuid(7, 0, 1) >> 18) & 1) << 1;
+        return f;
+    }
+
+    /// <summary>A random 64-bit value, or 0: the CPU had none ready in 10 tries.</summary>
+    private static long RdRand()
+    {
+        for (int i = 0; i < 10; i++)
+        {
+            long v = M12.Arch.Common.X64.RdRand();
+            if (v != 0)
+                return v;
+        }
+        return 0;
+    }
+
+    private static long RdSeed()
+    {
+        for (int i = 0; i < 10; i++)
+        {
+            long v = M12.Arch.Common.X64.RdSeed();
+            if (v != 0)
+                return v;
+            M12.Arch.Common.X64.Pause();
+        }
+        return 0;
+    }
+
     private static long Draw(int src)
     {
         if (src == 2)
-            return X64.RdSeed();
+            return RdSeed();
         if (src == 1)
-            return X64.RdRand();
+            return RdRand();
         return 0;
     }
 
@@ -161,7 +194,7 @@ public static class Entropy
     // finds it.
     private static void JitterSample(int work)
     {
-        long t0 = X64.ReadTsc();
+        long t0 = M12.Arch.Common.X64.ReadTsc();
         if (work != 0)
         {
             int steps = 16 + (walk & 63);
@@ -172,7 +205,7 @@ public static class Entropy
                 i = i + 1;
             }
         }
-        long t1 = X64.ReadTsc();
+        long t1 = M12.Arch.Common.X64.ReadTsc();
         long delta = t1 - t0;
         if (work == 0)
         {
@@ -322,7 +355,7 @@ public static class Entropy
     // block replaces it
     private static void Reseed()
     {
-        Mix(X64.ReadTsc());
+        Mix(M12.Arch.Common.X64.ReadTsc());
         Mix(Hardware());
         key[0] = key[0] ^ (int)pool0;
         key[1] = key[1] ^ (int)(pool0 >> 32);
@@ -381,7 +414,7 @@ public static class Entropy
     /// userPtr: the bytes written. A fault part way stops there and returns
     /// what was written (Linux getrandom: a short count, the caller loops);
     /// -1 only if not even the first byte could be written (EFAULT).</summary>
-    public static int FillUser(int userPtr, int len)
+    public static int FillUser(long userPtr, int len)
     {
         if (len > MAX_PER_CALL)
             len = MAX_PER_CALL;
@@ -405,7 +438,7 @@ public static class Entropy
             int chunk = 64;
             if (chunk > len - done)
                 chunk = len - done;
-            int toPage = 4096 - ((userPtr + done) & 4095);
+            int toPage = 4096 - (int)((userPtr + done) & 4095);
             if (chunk > toPage)
                 chunk = toPage;
             if (UserCopy.CopyToUser(userPtr + done, blockBuf, chunk) != UserCopy.OK)

@@ -9,6 +9,9 @@ gitignore
 *.rsuser
 *.suo
 *.user
+# Magnos source folder os/M12.User: the rule above is for Visual Studio files,
+# and git on Windows matches it without case
+!os/M12.User/
 *.userosscache
 *.sln.docstates
 
@@ -23,6 +26,11 @@ gitignore
 x64/
 x86/
 bld/
+# Magnos source folders named X64 (os/M12.Kernel/X64, os/M12.Boot/Arch/X64): the
+# rule above is for build output, and git on Windows matches it without case
+!os/**/X64/
+!lib/**/X64/
+!compiler/**/X64/
 [Bb]in/
 [Oo]bj/
 [Ll]og/

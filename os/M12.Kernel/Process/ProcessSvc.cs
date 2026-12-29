@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 /// <summary>
@@ -96,7 +97,7 @@ public static partial class Process
         int mod = ModuleOf(id);
         if (mod < 0 || Multiboot.GetModuleCount() <= mod)
             return -1;
-        int p = CreateFromElf(Multiboot.GetModulePtrAt(mod), Multiboot.GetModuleSizeAt(mod), 0);
+        int p = CreateFromModule(mod);
         if (p < 0)
             return p;
         Table[p].Parent = INIT_PID;
@@ -112,9 +113,23 @@ public static partial class Process
         return p;
     }
 
-    /// <summary>The boot module of service id: the id itself. (Until
-    /// 2026-12-06 SVC_USB had none - DRV/XHCI.ELF was Init's child and claimed
-    /// the id, SVC_CLAIM - and the ids past it were module id - 1.)</summary>
+    /// <summary>A process from boot module mod, read through the kernel's own
+    /// page tables. The loader may put a module anywhere below 2 GB - also inside
+    /// the user windows (the image area, the heap: 0x20000000..0x40000000), which
+    /// no process's tables map to it. At boot the kernel's tables are loaded;
+    /// SVC_RESTART runs in the caller's, and read the caller's own page there, or
+    /// faulted (a real computer's firmware put the modules at about
+    /// 760 MB, and `test ahci` stopped the kernel when the AHCI server restarted
+    /// its driver; QEMU with 6 GB put them near 2 GB).</summary>
+    private static int CreateFromModule(int mod)
+    {
+        long was = EnterKernelTables();
+        int p = CreateFromElf(Multiboot.GetModulePtrAt(mod), Multiboot.GetModuleSizeAt(mod), 0);
+        LeaveKernelTables(was);
+        return p;
+    }
+
+    /// <summary>The boot module of service id: the id itself.</summary>
     public static int ModuleOf(int id)
     {
         return id;
@@ -323,6 +338,12 @@ public static partial class Process
         return 0;
     }
 
+    /// <summary>The service (SVC_*) slot pid runs, -1 none (PanicScreen).</summary>
+    public static int ServiceOfSlot(int pid)
+    {
+        return svcPid == null ? -1 : SvcIdOf(pid);
+    }
+
     private static int SvcIdOf(int pid)
     {
         int id = 1;
@@ -416,6 +437,10 @@ public static partial class Process
             return PciConfig.SplitSelfTest;
         if (what == M12.Abi.SyscallABI.BOOTINFO_FB_SPLIT_SYNTH)
             return PciConfig.SplitSynthTest;
+        if (what == M12.Abi.SyscallABI.BOOTINFO_PANIC_SCREEN)
+            return PanicScreen.State();
+        if (what == M12.Abi.SyscallABI.BOOTINFO_PANIC_MAP)
+            return PanicScreen.MapSelfTest;
         if (what == M12.Abi.SyscallABI.BOOTINFO_BOOTVOL_LO || what == M12.Abi.SyscallABI.BOOTINFO_BOOTVOL_HI)
         {
             if (Multiboot.BootVolKnown == 0)
@@ -443,8 +468,8 @@ public static partial class Process
             return UserPidOfSlot(SvcStart(a));
         }
         // ... and learns its pid here, never from a message: anyone may send
-        // Init one, and Init tells the keyboard whom to subscribe to (2026-12-06
-        // review: an announce's sender was taken - a forged one won the keyboard)
+        // Init one, and Init tells the keyboard whom to subscribe to (if
+        // an announce's sender were taken, a forged one would win the keyboard)
         if (op == M12.Abi.SyscallABI.SVC_PID && a == M12.Abi.SyscallABI.SVC_USB && self == INIT_PID)
         {
             if (svcPid[a] < 0)

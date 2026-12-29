@@ -1153,9 +1153,13 @@ static long m12_call(long nr, long a, long b, long c)
 #define M12_INVARIANTS 105            /* op PI_CHECK (0): violations now */
 #define M12_SIGACTION_EX 101          /* act = { handler, flags, mask } (32-bit) */
 static int shm_sender, shm_type, shm_len;
+/* the whole rax: the shm window is in the high window (-1 is
+ * sign-extended) */
 static long m12_recv_shm(void)
 {
-    return m12_call(M12_RECV_SHM, (long)&shm_sender, (long)&shm_type, (long)&shm_len);
+    long r;
+    __asm__ volatile("int $0x80" : "=a"(r) : "a"((long)M12_RECV_SHM), "c"((long)&shm_sender), "d"((long)&shm_type), "b"((long)&shm_len) : "memory");
+    return r;
 }
 /* 1 if addr cannot be read by the kernel for this process (EFAULT): no mapping there */
 static int unmapped_at(long addr)
@@ -1593,55 +1597,69 @@ static int group_native_handler(void)
     return 0;
 }
 
+/* Runs one group; one that takes long says so (24 s on two CPUs
+ * against 5 s on eight, and nothing told which group). */
+static int timed(int (*group)(void), const char *name)
+{
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int r = group();
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+    if (ms >= 300)
+        printf("cthread: %s took %ld ms\n", name, ms);
+    return r;
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
     struct utsname u;
     on_m12 = uname(&u) == 0 && strstr(u.release, "m12") != NULL;
     int r;
-    if ((r = group_create()) != 0)
+    if ((r = timed(group_create, "group_create")) != 0)
         return r;
-    if ((r = group_tls()) != 0)
+    if ((r = timed(group_tls, "group_tls")) != 0)
         return r;
-    if ((r = group_mutex()) != 0)
+    if ((r = timed(group_mutex, "group_mutex")) != 0)
         return r;
-    if ((r = group_cond()) != 0)
+    if ((r = timed(group_cond, "group_cond")) != 0)
         return r;
-    if ((r = group_exit()) != 0)
+    if ((r = timed(group_exit, "group_exit")) != 0)
         return r;
-    if ((r = group_futex()) != 0)
+    if ((r = timed(group_futex, "group_futex")) != 0)
         return r;
-    if ((r = group_robust()) != 0)
+    if ((r = timed(group_robust, "group_robust")) != 0)
         return r;
-    if ((r = group_signals()) != 0)
+    if ((r = timed(group_signals, "group_signals")) != 0)
         return r;
-    if ((r = group_process()) != 0)
+    if ((r = timed(group_process, "group_process")) != 0)
         return r;
-    if ((r = group_requeue()) != 0)
+    if ((r = timed(group_requeue, "group_requeue")) != 0)
         return r;
-    if ((r = group_futex_addr()) != 0)
+    if ((r = timed(group_futex_addr, "group_futex_addr")) != 0)
         return r;
-    if ((r = group_sigmodel()) != 0)
+    if ((r = timed(group_sigmodel, "group_sigmodel")) != 0)
         return r;
-    if ((r = group_stacks()) != 0)
+    if ((r = timed(group_stacks, "group_stacks")) != 0)
         return r;
-    if ((r = group_depth()) != 0)
+    if ((r = timed(group_depth, "group_depth")) != 0)
         return r;
-    if ((r = group_clone_tid()) != 0)
+    if ((r = timed(group_clone_tid, "group_clone_tid")) != 0)
         return r;
-    if ((r = group_cow_race()) != 0)
+    if ((r = timed(group_cow_race, "group_cow_race")) != 0)
         return r;
-    if ((r = group_shm()) != 0)
+    if ((r = timed(group_shm, "group_shm")) != 0)
         return r;
-    if ((r = group_pipe_unmap()) != 0)
+    if ((r = timed(group_pipe_unmap, "group_pipe_unmap")) != 0)
         return r;
-    if ((r = group_job_control()) != 0)
+    if ((r = timed(group_job_control, "group_job_control")) != 0)
         return r;
-    if ((r = group_native_handler()) != 0)
+    if ((r = timed(group_native_handler, "group_native_handler")) != 0)
         return r;
-    if ((r = group_stop_masks()) != 0)
+    if ((r = timed(group_stop_masks, "group_stop_masks")) != 0)
         return r;
-    if ((r = group_fill()) != 0)          /* last: it exhausts the VMA rows */
+    if ((r = timed(group_fill, "group_fill")) != 0)          /* last: it exhausts the VMA rows */
         return r;
     unsigned long long want = ((1ULL << (CTHREAD_GROUPS + 1)) - 1) & ~1ULL;
     if (groups_seen != want) {

@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 /// <summary>
@@ -26,14 +27,14 @@ public static partial class VMA
 {
     public const int PROT_NONE_K = 0x200;
 
-    private static int[] prS;
-    private static int[] prE;
+    private static long[] prS;
+    private static long[] prE;
     private static int[] prP;
     private static int protectBugs;      // a PTE change failed after the prechecks (diagnostic)
 
     /// <summary>The PTE of va in cr3 (flags included), 0 if not mapped by a
     /// present 4K entry.</summary>
-    private static long PteOf(long cr3, int va)
+    private static long PteOf(long cr3, long va)
     {
         long pml4e = Memory.ReadU64(cr3);
         if ((pml4e & Paging.Present) == 0)
@@ -59,13 +60,15 @@ public static partial class VMA
     /// (Cow if the page may be written). A MAP_SHARED page keeps its data
     /// (Linux: it refaults from the shared object). Device pages untouched.
     /// </summary>
-    public static int MadviseDontNeed(int start, int end)
+    public static int MadviseDontNeed(long start, long end)
     {
         int pid = Process.MemOf(Process.GetCurrentId());
         if (pid < 0 || pid >= Process.SlotCap)
             return Capability.Fail(Capability.EINVAL);
+        if (InGcReserve(start, end) != 0)
+            return Capability.Fail(Capability.EPERM);      // the GC range's pages are the runtime's (GcReserveStart)
         long cr3 = Process.GetCr3(pid);
-        int page = start & -Memory.FrameSize;
+        long page = start & -Memory.FrameSize;
         while (page < end)
         {
             long pte = PteOf(cr3, page);
@@ -100,7 +103,7 @@ public static partial class VMA
     /// process (msync: Linux ENOMEM otherwise): inside the mmap window by
     /// VMA rows (a shared file row's pages past EOF count - the row exists),
     /// elsewhere by the process's image / heap / stack windows.</summary>
-    public static int RangeMapped(int start, long end)
+    public static int RangeMapped(long start, long end)
     {
         int pid = Process.MemOf(Process.GetCurrentId());
         if (pid < 0 || pid >= Process.SlotCap || start < 0)
@@ -109,8 +112,8 @@ public static partial class VMA
         long a = start;
         while (a < end)
         {
-            int ia = (int)a;
-            if (ia >= AddressSpace.MmapBase && ia < AddressSpace.MmapWindowEnd)
+            long ia = a;
+            if (InMapWindow(ia, ia + 1) != 0)
             {
                 int r = RowAt(baseSlot, ia & -Memory.FrameSize);
                 if (r < 0)
@@ -118,7 +121,7 @@ public static partial class VMA
                 a = VmaEnd[r];
                 continue;
             }
-            int we = UserAccess.UserWindowEnd(ia);
+            long we = UserAccess.UserWindowEnd(ia);
             if (we == 0)
                 return 0;
             a = we;
@@ -128,7 +131,7 @@ public static partial class VMA
 
     /// <summary>1 iff addr (the current process's) lies in a MAP_SHARED
     /// file row but has no page - past the end of the file (SIGBUS).</summary>
-    public static int IsSharedHole(int addr)
+    public static int IsSharedHole(long addr)
     {
         int pid = Process.MemOf(Process.GetCurrentId());
         if (pid < 0 || pid >= Process.SlotCap)
@@ -141,7 +144,7 @@ public static partial class VMA
         return 1;
     }
 
-    private static int RowAt(int baseSlot, int page)
+    private static int RowAt(int baseSlot, long page)
     {
         int i = 0;
         while (i < RowsPerProc)
@@ -156,7 +159,44 @@ public static partial class VMA
 
     private static int prN;
 
-    private static void AddRow(int s, int e, int p)
+    private static int scratchFail;      // PI_SMP 161: the scratch array (1..3) the next ScratchRows does not get
+
+    /// <summary>The scratch rows prS / prE / prP, made if there are none (at
+    /// first, and after the row space grew). 1, or 0 = no memory: none of them
+    /// is kept (`new` gives null when the kernel's heap is
+    /// full, and AddRow wrote through it).</summary>
+    private static int ScratchRows()
+    {
+        if (prS != null)
+            return 1;
+        int fail = scratchFail;
+        scratchFail = 0;
+        long[] s = fail == 1 ? null : new long[3 * RowsPerProc];
+        long[] e = fail == 2 ? null : new long[3 * RowsPerProc];
+        int[] p = fail == 3 ? null : new int[3 * RowsPerProc];
+        if (s == null || e == null || p == null)
+            return 0;
+        prE = e;
+        prP = p;
+        prS = s;
+        return 1;
+    }
+
+    /// <summary>PI_SMP 161 (CAP_SYS_ADMIN; `test himem`): the scratch rows are
+    /// dropped and the next mprotect does not get the which-th array (1..3; 0:
+    /// gets them all).</summary>
+    public static int FailScratch(int which)
+    {
+        if (Capability.Has(Process.GetCurrentId(), Capability.CAP_SYS_ADMIN) == 0)
+            return Capability.Fail(Capability.EPERM);
+        if (which < 0 || which > 3)
+            return Capability.Fail(Capability.EINVAL);
+        prS = null;
+        scratchFail = which;
+        return 0;
+    }
+
+    private static void AddRow(long s, long e, int p)
     {
         prS[prN] = s;
         prE[prN] = e;
@@ -169,15 +209,11 @@ public static partial class VMA
     /// caller) of pid (current, cr3 its address space): PTE flags `flags`,
     /// VMA protection `prot`. 0, or -1 with errno.
     /// </summary>
-    public static int ProtectRange(int pid, long cr3, int start, int end, int flags, int prot)
+    public static int ProtectRange(int pid, long cr3, long start, long end, int flags, int prot)
     {
-        EnsureRows(pid, 2);                  // a range inside a row splits it in three
-        if (prS == null)
-        {
-            prS = new int[3 * RowsPerProc];
-            prE = new int[3 * RowsPerProc];
-            prP = new int[3 * RowsPerProc];
-        }
+        EnsureRows(pid, 2);                  // a range inside a row splits it in three (if there is no room: refused at step 3)
+        if (ScratchRows() == 0)
+            return Capability.Fail(Capability.ENOMEM);
         int baseSlot = VmaSlotIndex(pid, 0);
 
         // 1 + 2: every page. No frames are needed: a shared frame made
@@ -185,8 +221,8 @@ public static partial class VMA
         // Protect). The row and the user window of a page are looked up
         // again only when the page leaves them (a search of every row a
         // page, plus the window's: most of a long mprotect's hold).
-        int page = start;
-        int winEnd = 0;
+        long page = start;
+        long winEnd = 0;
         int row = -1;
         while (page < end)
         {
@@ -222,10 +258,10 @@ public static partial class VMA
         while (i < RowsPerProc)
         {
             int idx = baseSlot + i;
-            int s = VmaStart[idx];
+            long s = VmaStart[idx];
             if (s >= 0)
             {
-                int e = VmaEnd[idx];
+                long e = VmaEnd[idx];
                 int p = VmaProt[idx];
                 if (e <= start || s >= end)
                     AddRow(s, e, p);
@@ -233,10 +269,10 @@ public static partial class VMA
                 {
                     if (s < start)
                         AddRow(s, start, p);
-                    int ms = s;
+                    long ms = s;
                     if (start > ms)
                         ms = start;
-                    int me = e;
+                    long me = e;
                     if (end < me)
                         me = end;
                     AddRow(ms, me, prot | (p & (VMA_SHARED_K | VMA_NOWRITE_K)));    // a shared row stays shared
@@ -313,7 +349,7 @@ public static partial class VMA
     /// the current one): a copy-on-write page gets its private copy first
     /// (with cr3 loaded - ResolveCowPage acts on the loaded one). 0, or -1 if
     /// va is not a writable user page there. clone(CLONE_CHILD_SETTID).</summary>
-    public static int WriteU32Into(long cr3, int va, int value)
+    public static int WriteU32Into(long cr3, long va, int value)
     {
         // byte by byte: any alignment, and a word across two pages
         int i = 0;
@@ -326,11 +362,11 @@ public static partial class VMA
         return 0;
     }
 
-    private static int WriteU8Into(long cr3, int va, int value)
+    private static int WriteU8Into(long cr3, long va, int value)
     {
         if (UserAccess.UserWindowEnd(va) == 0)
             return -1;
-        int page = va & -Memory.FrameSize;
+        long page = va & -Memory.FrameSize;
         long pte = PteOf(cr3, page);
         if (pte == 0 || (pte & Paging.User) == 0)
             return -1;
@@ -358,10 +394,10 @@ public static partial class VMA
     /// (pid current, its CR3 loaded) - a copy-on-write page (a writable
     /// mapping still on the zero frame) gets its private frame. Best effort,
     /// like Linux: out of frames it stops, the mapping stays (lazy).</summary>
-    public static void Populate(int pid, int start, int len)
+    public static void Populate(int pid, long start, long len)
     {
-        int end = start + ((len + Memory.FrameSize - 1) & -Memory.FrameSize);
-        int page = start;
+        long end = start + ((len + Memory.FrameSize - 1) & -(long)Memory.FrameSize);
+        long page = start;
         while (page < end)
         {
             if (Paging.IsCowPage(page) != 0 && Paging.ResolveCowPage(page) == 0)

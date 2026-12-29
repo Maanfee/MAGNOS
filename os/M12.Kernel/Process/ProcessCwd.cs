@@ -76,7 +76,7 @@ public static partial class Process
 
     /// <summary>LAL getcwd: the path + NUL into buf; its length with the
     /// NUL, or ERANGE (size too small) / EFAULT, as -errno.</summary>
-    public static int GetCwd(int pid, int buf, long size)
+    public static int GetCwd(int pid, long buf, long size)
     {
         int owner = MmOf(pid);
         int n = Table[owner].CwdLen;

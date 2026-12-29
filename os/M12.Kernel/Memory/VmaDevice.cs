@@ -4,7 +4,7 @@ namespace M12.Kernel;
 /// Device memory for user-space drivers (SYS_MAP_DEVICE): maps a physical
 /// device window - the graphics framebuffer, for DRV/FB.ELF (the console's text
 /// page: SYS_CONSOLE CON_TEXT_PAGE, MapDeviceRange) - into the caller's mmap
-/// window as an ordinary VMA row tagged
+/// window - the high one - as an ordinary VMA row tagged
 /// PROT_DEVICE. Such a row is NOT RAM the process owns:
 ///   * its pages are never refcounted, freed or COW-shared (exit unmaps
 ///     only - FreeAllForProcess; fork does not inherit it - CloneAllForFork);
@@ -15,7 +15,7 @@ public static partial class VMA
 {
     public const int PROT_DEVICE = 0x100;
 
-    public static int MapDevice(long phys, int length)
+    public static long MapDevice(long phys, int length)
     {
         if (length <= 0 || (phys & (Memory.FrameSize - 1)) != 0)
             return Capability.Fail(Capability.EINVAL);
@@ -23,9 +23,9 @@ public static partial class VMA
         if (rounded < length)
             return Capability.Fail(Capability.EINVAL);
         // Only the graphics framebuffer (DRV/FB.ELF draws the console's cells
-        // there). The text page is not a physical window any more: 0xB8000 named
-        // it until 2026-12-10 (the old VGA text memory's address, kept as a name
-        // after text mode went) - now SYS_CONSOLE CON_TEXT_PAGE maps it, and
+        // there). The text page is not a physical window (0xB8000, the old VGA
+        // text memory's address, is none):
+        // SYS_CONSOLE CON_TEXT_PAGE maps it, and
         // 0xB8000 is EINVAL like any other non-device memory.
         // Each page its own type (Pat.FramebufferPageFlags: WB on RAM, else WC -
         // as the identity map has it, PciConfig); not at all when an identity
@@ -33,7 +33,7 @@ public static partial class VMA
         // would give a page two types).
         if (TextPage.InFramebuffer(phys, rounded) != 0 && PciConfig.FbRefused == 0)
         {
-            int at = MapDeviceRange(phys, length, FramebufferTypes);
+            long at = MapDeviceRange(phys, length, FramebufferTypes);
             if (at >= 0)
                 CountWcPages(phys, rounded);
             return at;
@@ -66,7 +66,7 @@ public static partial class VMA
     /// row, with extraFlags (Paging.CacheDisable | WriteThrough for device
     /// registers). The caller validated the range. The user address, or -1.
     /// </summary>
-    public static int MapDeviceRange(long phys, int length, int extraFlags)
+    public static long MapDeviceRange(long phys, int length, int extraFlags)
     {
         int pid = Process.MemOf(Process.GetCurrentId());   // a thread: its group's rows
         if (pid < 0 || pid >= Process.SlotCap)
@@ -82,7 +82,11 @@ public static partial class VMA
 
         EnsureRows(pid, 1);
         int baseSlot = VmaSlotIndex(pid, 0);
-        int start = FirstFitStart(baseSlot, rounded);
+        // In the high window (the low mmap window, ~256 MB shared
+        // with every other low mapping, before): the address is a whole nint
+        // in every driver (Dev.Addr). FirstFitIn passes over the GC and the
+        // sbrk heap's ranges.
+        long start = FirstFitIn(baseSlot, rounded, AddressSpace.HighBase, AddressSpace.HighEnd);
         if (start < 0)
             return Capability.Fail(Capability.ENOMEM);
         int slot = -1;
@@ -99,7 +103,7 @@ public static partial class VMA
         int flags = Paging.Present | Paging.User | Paging.Writable | Paging.NoExecute;
         if (extraFlags != FramebufferTypes)
             flags = flags | extraFlags;
-        int page = start;
+        long page = start;
         while (page < start + rounded)
         {
             int f = flags;
@@ -124,7 +128,7 @@ public static partial class VMA
     /// at start goes and its pages are unmapped - never freed (device
     /// registers, or DMA frames Core/PCI.cs owns). 0, or -1 if pid has
     /// no device row starting there.</summary>
-    public static int UnmapDeviceRange(int pid, int start)
+    public static int UnmapDeviceRange(int pid, long start)
     {
         if (pid < 0 || pid >= Process.SlotCap)
             return -1;
@@ -152,12 +156,12 @@ public static partial class VMA
     /// <summary>[from, from + length) of the device row at start of the calling
     /// process is not mapped (PCI.MapBar: an MSI-X table and its pending bits
     /// are the kernel alone's - an access there is a fault).</summary>
-    public static void PunchDeviceRange(int start, int from, int length)
+    public static void PunchDeviceRange(long start, long from, int length)
     {
         int pid = Process.MemOf(Process.GetCurrentId());
         long cr3 = Process.GetCr3(pid);
-        int a = start + (from & -Memory.FrameSize);
-        int e = start + ((from + length + Memory.FrameSize - 1) & -Memory.FrameSize);
+        long a = start + (from & -Memory.FrameSize);
+        long e = start + ((from + length + Memory.FrameSize - 1) & -Memory.FrameSize);
         int baseSlot = VmaSlotIndex(pid, 0);
         int i = 0;
         while (i < RowsPerProc)
@@ -193,7 +197,7 @@ public static partial class VMA
     }
 
     /// <summary>1 if [addr, end) touches a device row of baseSlot's process.</summary>
-    private static int TouchesDevice(int baseSlot, int addr, int end)
+    private static int TouchesDevice(int baseSlot, long addr, long end)
     {
         int i = 0;
         while (i < RowsPerProc)

@@ -1,4 +1,7 @@
-﻿namespace M12.Kernel;
+﻿using M12.Compiler.Core;
+using X64 = M12.Arch.Common.X64;
+
+namespace M12.Kernel;
 
 /// <summary>
 /// Bitmap physical frame allocator.
@@ -22,29 +25,36 @@ public static class Memory
     // - it invalidates a TLB entry for a VIRTUAL address, and no virtual
     // address in this kernel ever exceeds the small, fixed process/kernel
     // layout (see docs/EN/MemoryLayout.md) regardless of physical RAM size.
-    public static int ReadU32(long addr) { return 0; }
-    public static void WriteU32(long addr, int value) { }
-    /// <summary>A 16 / 8-bit store (device registers: PciConfig, ECAM) - memory.asm.</summary>
-    public static void WriteMmio16(long addr, int value) { }
-    public static void WriteMmio8(long addr, int value) { }
-    public static void Invlpg(int addr) { }
-    public static void ZeroPage(long addr) { }
-    public static void CopyPage(long src, long dst) { }
-    /// <summary>len bytes from src to dst, identity-mapped, not overlapping (memory.asm).</summary>
-    public static void Copy(long dst, long src, int len) { }
-    /// <summary>len zero bytes at dst (memory.asm).</summary>
-    public static void Zero(long dst, int len) { }
-    /// <summary>Every dword of the 4KB frame at addr = value (memory.asm).</summary>
-    public static void FillPage(long addr, int value) { }
+    [Intrinsic(TargetArchitecture.X64, "load32")]
+    public static extern int ReadU32(long addr);
+    [Intrinsic(TargetArchitecture.X64, "store32")]
+    public static extern void WriteU32(long addr, int value);
+    /// <summary>A 16 / 8-bit store (device registers: PciConfig, ECAM).</summary>
+    [Intrinsic(TargetArchitecture.X64, "store16")]
+    public static extern void WriteMmio16(long addr, int value);
+    [Intrinsic(TargetArchitecture.X64, "store8")]
+    public static extern void WriteMmio8(long addr, int value);
+    [Intrinsic(TargetArchitecture.X64, "invlpg")]
+    public static extern void Invlpg(long addr);
+    public static void ZeroPage(long addr) { X64.RepStosq(addr, 0, 512); }
+    public static void CopyPage(long src, long dst) { X64.RepMovsq(dst, src, 512); }
+    /// <summary>len bytes from src to dst, identity-mapped, not overlapping.</summary>
+    public static void Copy(long dst, long src, int len) { X64.RepMovsb(dst, src, (uint)len); }
+    /// <summary>len zero bytes at dst.</summary>
+    public static void Zero(long dst, int len) { X64.RepStosb(dst, 0, (uint)len); }
+    /// <summary>Every dword of the 4KB frame at addr = value.</summary>
+    public static void FillPage(long addr, int value) { X64.RepStosd(addr, value, 1024); }
     /// <summary>1 iff every dword of the 4KB frame at addr is value.</summary>
-    public static int CheckPage(long addr, int value) { return 0; }
+    public static int CheckPage(long addr, int value) { return X64.RepeScasd(addr, value, 1024); }
 
     // Reads/writes a full 64-bit value in one op - used by
     // Paging.cs/AddressSpace.cs to store a genuine 64-bit page-table
     // entry (bits 0-11 flags, 12-51 physical address, 63 = NX) instead of
     // the old lo/hi-dword-split-with-NxBitHigh hack.
-    public static long ReadU64(long addr) { return 0; }
-    public static void WriteU64(long addr, long value) { }
+    [Intrinsic(TargetArchitecture.X64, "load64")]
+    public static extern long ReadU64(long addr);
+    [Intrinsic(TargetArchitecture.X64, "store64")]
+    public static extern void WriteU64(long addr, long value);
 
     /// <summary>
     /// One byte, read through an ALIGNED 32-bit load. `ReadU32(addr) & 255`
@@ -133,9 +143,8 @@ public static class Memory
     /// ReservedEnd up where it lies whole inside one available region of the
     /// memory map and touches no boot module and not the demand-paging page,
     /// ending below the machine-area table (the windows above it are the
-    /// kernel's). It was ReservedEnd, or right after the modules when they
-    /// reached past it (2026-12-05) - under UEFI (2026-12-06, 1.2.0) neither
-    /// holds: OVMF keeps ACPI NVS ranges at 8 - 9 MB, and a UEFI loader puts the
+    /// kernel's). Not simply ReservedEnd, or right after the
+    /// modules when they reach past it: OVMF keeps ACPI NVS ranges at 8 - 9 MB, and a UEFI loader puts the
     /// modules wherever the firmware has room (near 2 GB: a table "after"
     /// them would run into the kernel-stack window). -1: no such place.
     /// No memory map (an older loader): the old rule.
@@ -332,8 +341,7 @@ public static class Memory
             // much real RAM exists. Assuming 64GB here is exactly the danger
             // this file previously (with its 1GB assumption) already fixed.
             // Instead of guessing, halt the boot.
-            Terminal.WriteLine("FATAL: no valid Multiboot memory map - refusing to guess RAM size");
-            while (true) { X64.Hlt(); }
+            PanicScreen.Stop("FATAL: no valid Multiboot memory map - refusing to guess RAM size");
         }
         if (highest > MaxPhysMemSize)
             highest = MaxPhysMemSize; // safe: we lower the bound, never raise it
@@ -393,22 +401,14 @@ public static class Memory
         // this table can be megabytes at real RAM sizes, and ZeroPage is
         // the same efficient per-page primitive every fresh page table
         // frame already uses.
-        // ... or after the boot modules when they reach past it: the table
-        // was always at ReservedEnd, and GRUB puts the modules right after
-        // the kernel - once they passed 8 MB (twelve modules, 2026-12-05:
-        // SRV/USBBLK.ELF and SRV/USBFAT.ELF at 8.1 - 9.1 MB) the zeroing
-        // below wrote over them, the kernel refused them as bad ELFs and the
-        // services never started (SRV/USBDISK.ELF's tail was already there -
-        // past its loaded segments, so it went unnoticed).
-        // Since 2026-12-06 (UEFI): FrameMetaPlace - a free place in RAM.
+        // Never over a boot module: the zeroing below would make it a bad
+        // ELF. FrameMetaPlace finds a free place in RAM.
         long frameMetaBytes = (long)TotalFrames * 4;
         FrameMetaFrames = (int)((frameMetaBytes + FrameSize - 1) / FrameSize);
         FrameMetaBase = FrameMetaPlace((long)FrameMetaFrames * FrameSize);
         if (FrameMetaBase < 0)
         {
-            Terminal.WriteLine("FATAL: no room for the frame metadata table below the kernel's windows");
-            X64.Cli();
-            while (true) { X64.Hlt(); }
+            PanicScreen.Stop("FATAL: no room for the frame metadata table below the kernel's windows");
         }
         long zAddr = FrameMetaBase;
         int zi = 0;
@@ -464,11 +464,11 @@ public static class Memory
         long stackLo = (long)AddressSpace.UserStackBase & -hp;
         long stackHi = ((long)AddressSpace.UserStackEnd + hp - 1) & -hp;
         MarkRangeUsed(stackLo, stackHi - stackLo);
-        long shmLo = (long)AddressSpace.ShmBase & -hp;
+        long mmapLo = (long)AddressSpace.MmapBase & -hp;
         long mmapHi = ((long)AddressSpace.MmapWindowEnd + hp - 1) & -hp;
-        MarkRangeUsed(shmLo, mmapHi - shmLo);
+        MarkRangeUsed(mmapLo, mmapHi - mmapLo);
         long imageLo = (long)AddressSpace.UserImageBase & -hp;
-        long heapHi = ((long)AddressSpace.HeapBase + AddressSpace.HeapMaxSize + hp - 1) & -hp;
+        long heapHi = ((long)AddressSpace.LowUserEnd + hp - 1) & -hp;   // the low window's user part (the heap is high)
         MarkRangeUsed(imageLo, heapHi - imageLo);
         if (FrameMetaBase + (long)FrameMetaFrames * FrameSize > KernelStacks.WindowBase)
         {
@@ -476,9 +476,7 @@ public static class Memory
             // into the kernel-stack window (about 20 GB of RAM): its
             // accesses would land in the stacks. Refuse to run rather than
             // corrupt them.
-            Terminal.WriteLine("FATAL: frame metadata overlaps the kernel-stack window (too much RAM for this layout)");
-            X64.Cli();
-            while (true) { X64.Hlt(); }
+            PanicScreen.Stop("FATAL: frame metadata overlaps the kernel-stack window (too much RAM for this layout)");
         }
 
         // The real (firmware/E820-derived) memory map: anything it marks
@@ -554,7 +552,7 @@ public static class Memory
             i = i + 1;
         }
 
-        // the boot framebuffer (third 2026-12-10 review): a framebuffer in
+        // the boot framebuffer: a framebuffer in
         // memory the map calls available - system memory a GPU scans out -
         // was handed out as free frames, the screen driver drawing into some
         // process's pages. Its device memory is out of the allocator already
@@ -783,7 +781,8 @@ public static class Memory
 
     // Test hook (PI_SMP 153, `test sbrkstress`): the next failLeft frame
     // allocations made while failPid runs inside a failure scope fail
-    // (FailScope: Process.ZeroHeapTail's split, the eager sbrk grow; PI_SMP
+    // (FailScope: Process.ZeroHeapTail's split, the eager sbrk grow, a MAP_FIXED
+    // over an old mapping; PI_SMP
     // 154: the first n of them go through) - that process and that
     // path only: a test reaches an out-of-frames path without starving the
     // system, and its own stack's COW faults (after a fork) still get frames.
@@ -800,6 +799,15 @@ public static class Memory
         if (n <= 0)
             failSkip = 0;
         return 0;
+    }
+
+    /// <summary>The frames the running process can have: the free ones, or
+    /// in a failure scope of its own what the test hook lets through.</summary>
+    public static int FreeFramesFor()
+    {
+        if (failLeft > 0 && failPid >= 0 && FailScope == failPid && Process.GetCurrentId() == failPid && failSkip < FreeCount)
+            return failSkip;
+        return FreeCount;
     }
 
     public static int FailAllocsAfter(int skip)
@@ -1533,7 +1541,7 @@ public static class Memory
         while (pid < Process.SlotCap)
         {
             long cr3 = Process.GetCr3(pid);
-            if (cr3 != 0 && Process.GetState(pid) != Process.STATE_EMPTY)
+            if (cr3 != 0 && Process.GetState(pid) != Process.STATE_EMPTY && VerifySeen(pid, cr3) == 0)
                 bad = bad + Paging.VerifyAddressSpace(cr3);
             pid = pid + 1;
         }
@@ -1561,6 +1569,21 @@ public static class Memory
         }
         X64.RestoreFlags(flags);
         return bad;
+    }
+
+    // Verify: 1 iff an earlier slot has this address space - the threads of a
+    // program share one, a vfork child borrows its parent's: its pages are
+    // counted once
+    private static int VerifySeen(int pid, long cr3)
+    {
+        int p = 0;
+        while (p < pid)
+        {
+            if (Process.GetCr3(p) == cr3 && Process.GetState(p) != Process.STATE_EMPTY)
+                return 1;
+            p = p + 1;
+        }
+        return 0;
     }
 
     /// <summary>For Paging.VerifyAddressSpace: 0 if phys is a live

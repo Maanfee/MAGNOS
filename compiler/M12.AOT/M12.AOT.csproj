@@ -1,0 +1,41 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>M12AOT</AssemblyName>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <!--**********************************************-->
+    <OutputPath>..\..\bin</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <!--**********************************************-->
+    <Copyright>Copyright (c) 2012-2027 Maanfee</Copyright>
+    <Authors>Maanfee Team (MF)</Authors>
+    <Company>Maanfee</Company>
+    <Version>1.0.0</Version>
+    <ApplicationIcon>Compiler.ico</ApplicationIcon>
+    <!--**********************************************-->
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <Optimize>True</Optimize>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Content Include="Compiler.ico" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\lib\M12.CoreLib\M12.CoreLib.csproj" />
+    <ProjectReference Include="..\M12.Compiler.Core\M12.Compiler.Core.csproj" />
+  </ItemGroup>
+
+  <!-- abi/*.inc as C# constants (M12.Abi.*): the compiler emits the garbage
+       collector's data in the format of abi/GcABI.inc -->
+  <Import Project="..\..\abi\Abi.targets" />
+
+</Project>

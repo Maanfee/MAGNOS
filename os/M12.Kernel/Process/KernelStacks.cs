@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 /// <summary>
@@ -74,6 +75,23 @@ public static class KernelStacks
         return 0;
     }
 
+    /// <summary>1 iff the 16 bytes at va are on a process's kernel stack (its
+    /// pages, not the guard) or on this CPU's own (gs-free: any CPU's).</summary>
+    public static int InStack(long va)
+    {
+        if (InWindow(va) != 0)
+            return (va - WindowBase) % SlotSize >= GuardBytes ? 1 : 0;
+        int c = 0;
+        while (c < SMP.CpuCount())
+        {
+            long top = CpuArea.Get64(c, M12.Abi.PerCpu.PCPU_KSTACK);
+            if (va < top && top - va <= StackPages * 4096)
+                return 1;
+            c = c + 1;
+        }
+        return 0;
+    }
+
     public static long Top(int pid)
     {
         return (long)WindowBase + (long)(pid + 1) * SlotSize;
@@ -105,12 +123,7 @@ public static class KernelStacks
             long pt = Memory.AllocFrame();
             if (pt == 0)
             {
-                Terminal.WriteLine("FATAL: no frame for the kernel stack page tables");
-                X64.Cli();
-                while (true)
-                {
-                    X64.Hlt();
-                }
+                PanicScreen.Stop("FATAL: no frame for the kernel stack page tables");
             }
             Memory.ZeroPage(pt);
             Memory.WriteU64(pd + ((WindowBase >> 21) + c) * 8L, pt | Paging.Present | Paging.Writable);

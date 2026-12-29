@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 /// <summary>
@@ -58,7 +59,7 @@ public static partial class Process
     private const int VK_CLONE = M12.Abi.SyscallABI.VK_CLONE;
 
     private const int FS_PATH_MAX = 4096;       // = UserAccess.MaxStringLen
-    private const int FS_HDR = 64;              // record header bytes (VR_PATH0)
+    private const int FS_HDR = M12.Abi.SyscallABI.VR_PATH0;   // record header bytes (88 since step 4.9)
 
     private static int fsServerPid;     // -1 until BootUserland (FsEnsure)
     private static int fsRejects;       // server replies refused by FsValid (ProcessDiag)
@@ -199,9 +200,10 @@ public static partial class Process
     /// now. Never returns (the reply sets the result and wakes the caller).
     /// </summary>
     // the next forwarded request's VR_OTHER (set right before it, e.g. pread's offset)
-    private static int fsNextOther;
+    private static long fsNextOther;
     // the next forwarded request's VR_X1..VR_X3 (SYS_SOCKCALL's arguments 4..6)
-    private static int fsNextX1, fsNextX2, fsNextX3;
+    // - 8 bytes each in the record since step 4.9 (a pointer goes whole)
+    private static long fsNextX1, fsNextX2, fsNextX3;
     // dirty MAP_SHARED file pages wait for the server (PageCache, VK_WRITEBACK)
     private static int fsWbPending;
     // [pid] the reply's aux value (VOP_REPLY d): SYS_PREAD - the file's identity
@@ -225,7 +227,7 @@ public static partial class Process
         return Table[pid].FsAux;
     }
 
-    public static int FsForward(int number, int a1, int a2, int a3, int pathMask, int kind)
+    public static int FsForward(int number, long a1, long a2, long a3, int pathMask, int kind)
     {
         FsEnsure();
         int pid = GetCurrentId();
@@ -253,14 +255,15 @@ public static partial class Process
         int i = 0;
         while (i < 3)
         {
-            int v = a1;
+            long v = a1;
             if (i == 1)
                 v = a2;
             if (i == 2)
                 v = a3;
             if ((pathMask & (1 << i)) != 0 && v != 0 && k < 2)
             {
-                int pe = FsCopyPath(pid, k, v, CwdJoins(number, i, a1, v));
+                // a path argument is the dispatcher's kernel copy (low memory)
+                int pe = FsCopyPath(pid, k, (int)v, CwdJoins(number, i, (int)a1, (int)v));
                 if (pe != 0)
                     return Capability.Fail(pe);
                 mask = mask | (1 << i);
@@ -302,7 +305,7 @@ public static partial class Process
     /// <summary>exec: 0 if path + argv are readable and fit (staged), else
     /// the errno (EFAULT / E2BIG) - before anything else, also before the
     /// server looks the file up.</summary>
-    public static int ExecArgsError(int pathPtr, int argvPtr)
+    public static int ExecArgsError(int pathPtr, long argvPtr)
     {
         return StageArgv(pathPtr, argvPtr);
     }
@@ -672,7 +675,7 @@ public static partial class Process
     // server is serving for pid (its current request only: FsValid) - the
     // bytes move between pid's buffer and the cached frames, in pid's
     // address space (EnterClient). 0, or -1 + EFAULT / ESRCH.
-    private static int FsPageCacheIo(int op, int pid, int seq, int id, int off, int len, int buf)
+    private static int FsPageCacheIo(int op, int pid, int seq, int id, int off, int len, long buf)
     {
         if (FsValid(pid, seq) == 0)
             return Capability.Fail(Capability.ESRCH);
@@ -693,7 +696,7 @@ public static partial class Process
     // VOP_PCMAP: pid's current request must be the SYS_PREAD that fills its
     // private file mapping (PREAD_MAPFILL), for exactly that mapping - the
     // server only names the file; the range is the one the kernel asked for.
-    private static int FsPageCacheMap(int pid, int seq, int id, int off, int len, int buf)
+    private static int FsPageCacheMap(int pid, int seq, int id, int off, int len, long buf)
     {
         if (FsValid(pid, seq) == 0)
             return Capability.Fail(Capability.ESRCH);
@@ -710,7 +713,7 @@ public static partial class Process
     /// src becomes pid's path frame for its SYS_FCHDIR, which the reply then
     /// makes the working directory (FsReply). ESRCH for another request,
     /// EFAULT / ENAMETOOLONG / EINVAL (not absolute) for the path.</summary>
-    private static int FsSetPath(int pid, int seq, int src)
+    private static int FsSetPath(int pid, int seq, long src)
     {
         if (FsLiveClient(pid, seq) == 0 || Table[pid].FsNum != M12.Abi.SyscallABI.SYS_FCHDIR)
             return Capability.Fail(Capability.ESRCH);
@@ -762,8 +765,9 @@ public static partial class Process
     // ---- SYS_VFS (server side) ----
 
     /// <summary>SYS_VFS: the server's interface (VOP_*). arg = the server's
-    /// record buffer (RECV) or an int[8] parameter block.</summary>
-    public static int FsServe(int op, int arg)
+    /// record buffer (RECV) or its parameter block (VOP_BLOCK), its address
+    /// whole (step 5: the server's memory is above 128 GB).</summary>
+    public static int FsServe(int op, long arg)
     {
         FsEnsure();
         int self = GetCurrentId();
@@ -775,14 +779,33 @@ public static partial class Process
             return self;
         if (op == M12.Abi.SyscallABI.VOP_RECV)
             return FsRecv(arg);
-        if (UserAccess.IsValidUserBufferForWrite(arg, 32) == 0)
+        if (UserAccess.IsValidUserBufferForWrite(arg, VOP_BLOCK) == 0)
             return Capability.Fail(Capability.EFAULT);
         int pid = FsArg(arg, 0);
         int seq = FsArg(arg, 4);
-        int a = FsArg(arg, 8);
-        int b = FsArg(arg, 12);
-        int c = FsArg(arg, 16);
-        int d = FsArg(arg, 20);
+        // a..d are 8 bytes each (64-bit plan step 4.4): the client's address
+        // is taken whole (VopWide); every other value must be an int - one
+        // with an upper half is refused, never cut
+        long wa = FsArg64(arg, 8);
+        long wb = FsArg64(arg, 16);
+        long wc = FsArg64(arg, 24);
+        long wd = FsArg64(arg, 32);
+        int vw = VopWide(op);
+        if (((vw & 1) == 0 && wa != (int)wa) || ((vw & 2) == 0 && wb != (int)wb)
+            || ((vw & 4) == 0 && wc != (int)wc) || ((vw & 8) == 0 && wd != (int)wd))
+            return Capability.Fail(Capability.EINVAL);
+        if (op == M12.Abi.SyscallABI.VOP_COPYIN)
+            return FsCopyIn(pid, seq, wa, wb, (int)wc);
+        if (op == M12.Abi.SyscallABI.VOP_COPYOUT)
+            return FsCopyOut(pid, seq, wa, wb, (int)wc);
+        if (op == M12.Abi.SyscallABI.VOP_STRIN)
+            return FsStrIn(pid, seq, wa, wb, (int)wc);
+        if (op == M12.Abi.SyscallABI.VOP_CHECK)
+            return FsCheck(pid, seq, wa, (int)wb, (int)wc);
+        int a = (int)wa;
+        int b = (int)wb;
+        int c = (int)wc;
+        int d = (int)wd;
         if (op == M12.Abi.SyscallABI.VOP_REPLY)
             return FsReply(pid, seq, a, b, c, d);
         if (op == M12.Abi.SyscallABI.VOP_NETKICK)
@@ -795,23 +818,15 @@ public static partial class Process
             return 0;
         }
         if (op == M12.Abi.SyscallABI.VOP_WBNEXT)
-            return PageCache.WbNext(a, b);
+            return PageCache.WbNext(a, wb);
         if (op == M12.Abi.SyscallABI.VOP_WBDONE)
             return PageCache.WbDone(a, b);
         if (op == M12.Abi.SyscallABI.VOP_PCFORGET)
             return PageCache.Forget(a);
         if (op == M12.Abi.SyscallABI.VOP_PCWRITE || op == M12.Abi.SyscallABI.VOP_PCREAD)
-            return FsPageCacheIo(op, pid, seq, a, b, c, d);
+            return FsPageCacheIo(op, pid, seq, a, b, c, wd);
         if (op == M12.Abi.SyscallABI.VOP_PCMAP)
-            return FsPageCacheMap(pid, seq, a, b, c, d);
-        if (op == M12.Abi.SyscallABI.VOP_COPYIN)
-            return FsCopyIn(pid, seq, a, b, c);
-        if (op == M12.Abi.SyscallABI.VOP_COPYOUT)
-            return FsCopyOut(pid, seq, a, b, c);
-        if (op == M12.Abi.SyscallABI.VOP_STRIN)
-            return FsStrIn(pid, seq, a, b, c);
-        if (op == M12.Abi.SyscallABI.VOP_CHECK)
-            return FsCheck(pid, seq, a, b, c);
+            return FsPageCacheMap(pid, seq, a, b, c, wd);
         if (op == M12.Abi.SyscallABI.VOP_SIGNAL)
         {
             if (FsLiveClient(pid, seq) == 0)
@@ -825,11 +840,11 @@ public static partial class Process
         if (op == M12.Abi.SyscallABI.VOP_QUERY)
             return FsQuery(pid, a, b);
         if (op == M12.Abi.SyscallABI.VOP_IMAGE)
-            return FsImage(pid, seq, a, b, c, d);
+            return FsImage(pid, seq, wa, b, c, wd);
         if (op == M12.Abi.SyscallABI.VOP_IMAGEPART)
-            return FsImagePart(pid, seq, a, b, c);
+            return FsImagePart(pid, seq, wa, b, c);
         if (op == M12.Abi.SyscallABI.VOP_SETPATH)
-            return FsSetPath(pid, seq, a);
+            return FsSetPath(pid, seq, wa);
         if (op == M12.Abi.SyscallABI.VOP_SETSTDIO)
         {
             if (pid < 0 || pid >= SlotCap)
@@ -842,7 +857,7 @@ public static partial class Process
 
     // One int of the server's parameter block (checked writable above, so
     // it cannot fault; -1 if it ever did).
-    private static int FsArg(int blk, int off)
+    private static int FsArg(long blk, int off)
     {
         long v = UserCopy.ReadU32FromUserOrFault(blk + off);
         if (v < 0)
@@ -850,10 +865,48 @@ public static partial class Process
         return (int)v;
     }
 
+    /// <summary>The VOP parameter block: pid, seq (4 bytes each), a, b, c, d
+    /// (8 bytes each, step 4.4).</summary>
+    private const int VOP_BLOCK = 40;
+
+    /// <summary>Which of a..d (bit 0 = a) a VOP takes whole: the client's
+    /// address (VOP_COPYIN's source, VOP_COPYOUT's destination, VOP_STRIN's
+    /// string, VOP_CHECK's pointer, VOP_PCWRITE / PCREAD / PCMAP's buffer) and
+    /// the server's own (step 5: the other side of the three copies,
+    /// VOP_WBNEXT's buffer, VOP_IMAGE's image and script, VOP_IMAGEPART's part,
+    /// VOP_SETPATH's path).</summary>
+    private static int VopWide(int op)
+    {
+        if (op == M12.Abi.SyscallABI.VOP_COPYIN || op == M12.Abi.SyscallABI.VOP_STRIN
+            || op == M12.Abi.SyscallABI.VOP_COPYOUT)
+            return 1 | 2;
+        if (op == M12.Abi.SyscallABI.VOP_CHECK || op == M12.Abi.SyscallABI.VOP_IMAGEPART
+            || op == M12.Abi.SyscallABI.VOP_SETPATH)
+            return 1;
+        if (op == M12.Abi.SyscallABI.VOP_WBNEXT)
+            return 2;
+        if (op == M12.Abi.SyscallABI.VOP_IMAGE)
+            return 1 | 8;
+        if (op == M12.Abi.SyscallABI.VOP_PCWRITE || op == M12.Abi.SyscallABI.VOP_PCREAD
+            || op == M12.Abi.SyscallABI.VOP_PCMAP)
+            return 8;
+        return 0;
+    }
+
+    // One 8-byte field of the block (checked writable above: two halves).
+    private static long FsArg64(long blk, int off)
+    {
+        long lo = UserCopy.ReadU32FromUserOrFault(blk + off);
+        long hi = UserCopy.ReadU32FromUserOrFault(blk + off + 4);
+        if (lo < 0 || hi < 0)
+            return -1;
+        return (hi << 32) | lo;
+    }
+
     /// <summary>VOP_RECV: the next record into the server's buffer (1), or
     /// block until there is one (woken with 0 - the server polls again).
     /// Cancels go first: a waiting client should not wait behind new work.</summary>
-    private static int FsRecv(int buf)
+    private static int FsRecv(long buf)
     {
         if (UserAccess.IsValidUserBufferForWrite(buf, M12.Abi.SyscallABI.VR_SIZE) == 0)
             return Capability.Fail(Capability.EFAULT);
@@ -893,7 +946,7 @@ public static partial class Process
         return 0; // unreachable
     }
 
-    private static int FsWriteRecord(int buf, int pid, int kind)
+    private static int FsWriteRecord(long buf, int pid, int kind)
     {
         long s = FsScratch();
         int i = 0;
@@ -906,17 +959,17 @@ public static partial class Process
         Memory.WriteU32(s + M12.Abi.SyscallABI.VR_PID, pid);
         Memory.WriteU32(s + M12.Abi.SyscallABI.VR_SEQ, Table[pid].FsSeqOf);
         Memory.WriteU32(s + M12.Abi.SyscallABI.VR_NUM, Table[pid].FsNum);
-        Memory.WriteU32(s + M12.Abi.SyscallABI.VR_A1, Table[pid].FsA1);
-        Memory.WriteU32(s + M12.Abi.SyscallABI.VR_A2, Table[pid].FsA2);
-        Memory.WriteU32(s + M12.Abi.SyscallABI.VR_A3, Table[pid].FsA3);
+        Memory.WriteU64(s + M12.Abi.SyscallABI.VR_A1, Table[pid].FsA1);
+        Memory.WriteU64(s + M12.Abi.SyscallABI.VR_A2, Table[pid].FsA2);
+        Memory.WriteU64(s + M12.Abi.SyscallABI.VR_A3, Table[pid].FsA3);
         Memory.WriteU32(s + M12.Abi.SyscallABI.VR_PATHS, Table[pid].FsPathMask);
         Memory.WriteU32(s + M12.Abi.SyscallABI.VR_UID, Capability.GetUid(pid));
         Memory.WriteU32(s + M12.Abi.SyscallABI.VR_EUID, Capability.GetEuid(pid));
         Memory.WriteU32(s + M12.Abi.SyscallABI.VR_CAPS, Capability.CapsOf(pid));
-        Memory.WriteU32(s + M12.Abi.SyscallABI.VR_OTHER, Table[pid].FsOther);
-        Memory.WriteU32(s + M12.Abi.SyscallABI.VR_X1, Table[pid].FsX1);
-        Memory.WriteU32(s + M12.Abi.SyscallABI.VR_X2, Table[pid].FsX2);
-        Memory.WriteU32(s + M12.Abi.SyscallABI.VR_X3, Table[pid].FsX3);
+        Memory.WriteU64(s + M12.Abi.SyscallABI.VR_OTHER, Table[pid].FsOther);
+        Memory.WriteU64(s + M12.Abi.SyscallABI.VR_X1, Table[pid].FsX1);
+        Memory.WriteU64(s + M12.Abi.SyscallABI.VR_X2, Table[pid].FsX2);
+        Memory.WriteU64(s + M12.Abi.SyscallABI.VR_X3, Table[pid].FsX3);
         if (UserCopy.CopyToUser(buf, s, FS_HDR) != UserCopy.OK)
             return Capability.Fail(Capability.EFAULT);
         if (kind == VK_REQ || kind == VK_EXEC)
@@ -1017,7 +1070,7 @@ public static partial class Process
     }
 
     // VOP_COPYIN(pid, seq, clientSrc, localDst, len)
-    private static int FsCopyIn(int pid, int seq, int src, int dst, int len)
+    private static int FsCopyIn(int pid, int seq, long src, long dst, int len)
     {
         if (FsLiveClient(pid, seq) == 0)
             return Capability.Fail(Capability.ESRCH);
@@ -1044,7 +1097,7 @@ public static partial class Process
 
     // VOP_COPYOUT(pid, seq, localSrc, clientDst, len): COW in the client's
     // buffer is resolved first (in its own address space).
-    private static int FsCopyOut(int pid, int seq, int src, int dst, int len)
+    private static int FsCopyOut(int pid, int seq, long src, long dst, int len)
     {
         if (FsLiveClient(pid, seq) == 0)
             return Capability.Fail(Capability.ESRCH);
@@ -1073,7 +1126,7 @@ public static partial class Process
 
     // VOP_STRIN(pid, seq, clientStr, localDst, max): length (NUL copied
     // too), UserCopy.FAULT or UserCopy.TOOLONG.
-    private static int FsStrIn(int pid, int seq, int src, int dst, int max)
+    private static int FsStrIn(int pid, int seq, long src, long dst, int max)
     {
         if (FsLiveClient(pid, seq) == 0)
             return Capability.Fail(Capability.ESRCH);
@@ -1092,7 +1145,7 @@ public static partial class Process
 
     // VOP_CHECK(pid, seq, ptr, len, kind): kind 0 readable buffer, 1
     // writable buffer (COW resolved), 2 C string. 1 = valid.
-    private static int FsCheck(int pid, int seq, int ptr, int len, int kind)
+    private static int FsCheck(int pid, int seq, long ptr, int len, int kind)
     {
         if (FsLiveClient(pid, seq) == 0)
             return 0;
@@ -1169,7 +1222,7 @@ public static partial class Process
     /// (off 0) starts a new image. EBUSY while another client's image is
     /// staged (that client has not run yet) or being staged.
     /// </summary>
-    private static int FsImagePart(int pid, int seq, int src, int len, int off)
+    private static int FsImagePart(int pid, int seq, long src, int len, int off)
     {
         if (FsLiveClient(pid, seq) == 0 || Table[pid].FsKind != VK_EXEC)
             return Capability.Fail(Capability.ESRCH);
@@ -1217,7 +1270,7 @@ public static partial class Process
     /// server's "interp\0arg\0" (each at most 255 bytes). EBUSY while another
     /// client's image is still staged (that client has not run yet).
     /// </summary>
-    private static int FsImage(int pid, int seq, int src, int size, int interpOff, int script)
+    private static int FsImage(int pid, int seq, long src, int size, int interpOff, long script)
     {
         // interpOff: where the program's interpreter (PT_INTERP, staged
         // after it, page-aligned) starts in the image; 0 = none

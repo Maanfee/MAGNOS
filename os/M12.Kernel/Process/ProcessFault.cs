@@ -5,8 +5,8 @@ namespace M12.Kernel;
 /// compiled by M12AOT registers its runtime's fault routine with
 /// SYS_EX_HANDLER the first time it enters a try block. When that process
 /// later hits a divide error (#DE) or a page fault on the null page while
-/// a try frame is active (the user word ExDepthAddr - the runtime's
-/// m12_ex_sp - is non-zero), isr.asm resumes it at the routine instead of
+/// a try frame is active (the user word ExDepthAddr - TCB_EX_SP of the thread
+/// that registered, ThreadABI.inc - is non-zero), isr.asm resumes it at the routine instead of
 /// killing it: rcx = vector, rdx = fault address. The routine throws
 /// DivideByZeroException / NullReferenceException, which the program's own
 /// catch then handles. With no frame active, or for any other fault, the
@@ -21,9 +21,10 @@ public static partial class Process
     /// <summary>Faults below this address count as a null dereference.</summary>
     private const int NULL_PAGE_LIMIT = 0x10000;
 
-    /// <summary>SYS_EX_HANDLER(handler, depthAddr): both inside the caller's
-    /// own image; handler 0 unregisters. 0 or -EINVAL.</summary>
-    public static int SetExHandler(int handler, int depthAddr)
+    /// <summary>SYS_EX_HANDLER(handler, depthAddr), of the calling thread:
+    /// the routine inside the program's own image, the word in user memory (a
+    /// TCB); handler 0 unregisters. 0 or -EINVAL.</summary>
+    public static int SetExHandler(int handler, long depthAddr)
     {
         int pid = GetCurrentId();
         if (pid < 0)
@@ -36,7 +37,7 @@ public static partial class Process
         }
         int lo = Table[pid].ImageStart;
         int hi = Table[pid].ImageEnd;
-        if (handler < lo || handler >= hi || depthAddr < lo || depthAddr > hi - 8)
+        if (handler < lo || handler >= hi || UserAccess.IsUserRange(depthAddr, 8) == 0)
             return Capability.Fail(Capability.EINVAL);
         Table[pid].ExHandler = handler;
         Table[pid].ExDepthAddr = depthAddr;
@@ -48,7 +49,7 @@ public static partial class Process
     /// address to resume at instead, or 0 (kill as before). vector 0 = #DE,
     /// 14 = #PF (cr2 = the faulting address); rip = the faulting instruction.
     /// </summary>
-    public static int UserFaultRedirect(int vector, int cr2, int rip)
+    public static int UserFaultRedirect(int vector, long cr2, int rip)
     {
         int pid = GetCurrentId();
         if (pid < 0)

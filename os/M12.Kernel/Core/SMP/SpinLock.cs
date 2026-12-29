@@ -1,4 +1,5 @@
 ﻿namespace M12.Kernel;
+using X64 = M12.Arch.Common.X64;
 
 /// <summary>
 /// A spinlock (docs/EN/SmpPlan.md stage 2): a ticket lock - CPUs get the lock in
@@ -293,12 +294,7 @@ public static class SpinLock
     private static void SelfDeadlock(int l)
     {
         X64.Cli();
-        Terminal.Write("SpinLock: lock ");
-        Terminal.WriteHex(l);
-        Terminal.WriteLine(" taken again by the CPU that holds it - halted");
-        while (true)
-        {
-            X64.Hlt();
-        }
+        // (the screen first: the lock may be the console's own)
+        PanicScreen.Stop("SpinLock: a lock was taken again by the CPU that holds it");
     }
 }

@@ -38,7 +38,9 @@
 // the 32-bit form. float/double/decimal overloads are absent because the
 // compiler has no floating-point support at all (ILReader rejects every
 // r4/r8 opcode); object overloads are absent for the same no-boxing reason.
+
 namespace M12.Kernel;
+using X64 = M12.Arch.Common.X64;
 
 public unsafe static partial class Terminal
 {
@@ -147,23 +149,31 @@ public unsafe static partial class Terminal
 
     #region - Unlocked core -
 
-    private static void PutBytes(byte* p)
+    // Text is UTF-16 in memory and UTF-8 on its way out (M12.CoreLib's
+    // Utf8), as a program's.
+    private static void PutString(string s)
     {
-        if ((long)p == 0)
+        if (s == null)
             return;
-        while (*p != 0)
+        byte* buf = stackalloc byte[64];
+        int from = 0;
+        while (from < s.Length)
         {
-            Out(*p);
-            p++;
+            int n = M12.CoreLib.Utf8.Encode(s, ref from, buf, 64);
+            for (int i = 0; i < n; i++)
+                Out(buf[i]);
         }
     }
 
-    private static void PutString(string s)
+    // one UTF-16 character (half a surrogate pair by itself: U+FFFD)
+    private static void PutChar(int c)
     {
-        fixed (char* p = s)
-        {
-            PutBytes((byte*)p);
-        }
+        if (c >= 0xD800 && c <= 0xDFFF)
+            c = 0xFFFD;
+        byte* buf = stackalloc byte[4];
+        int n = M12.CoreLib.Utf8.Put(c, buf);
+        for (int i = 0; i < n; i++)
+            Out(buf[i]);
     }
 
     private static void PutChars(char[] buffer, int index, int count)
@@ -177,7 +187,7 @@ public unsafe static partial class Terminal
         int i = index;
         while (i < end)
         {
-            Out(buffer[i]);
+            PutChar(buffer[i]);
             i = i + 1;
         }
     }
@@ -318,13 +328,13 @@ public unsafe static partial class Terminal
     {
         if (args != null)
             argc = args.Length;
-        fixed (char* pf = format)
+        if (format == null)
+            return;
+        int length = format.Length;
+        fixed (char* f = format)        // f[length] is a NUL
         {
-            byte* f = (byte*)pf;
-            if ((long)f == 0)
-                return;
             int i = 0;
-            while (f[i] != 0)
+            while (i < length)
             {
                 int c = f[i];
                 if (c == '{')
@@ -376,7 +386,7 @@ public unsafe static partial class Terminal
                             i = i + 1;
                         }
                     }
-                    while (f[i] != 0 && f[i] != '}')
+                    while (i < length && f[i] != '}')
                         i = i + 1;
                     if (f[i] == '}')
                         i = i + 1;
@@ -398,7 +408,7 @@ public unsafe static partial class Terminal
                     i = i + 1;
                     continue;
                 }
-                Out(c);
+                PutChar(c);
                 i = i + 1;
             }
         }

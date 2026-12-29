@@ -7,15 +7,34 @@
     <OutputType>Exe</OutputType>
     <TargetFramework>net11.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>disable</Nullable>
+    <Nullable>annotations</Nullable>
     <Optimize>True</Optimize>
     <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <!-- BclTest: Magnos has the invariant culture only -->
+    <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|AnyCPU'">
+    <Optimize>True</Optimize>
+    <DebugType>none</DebugType>
+  </PropertyGroup>
+  
   <ItemGroup>
-    <Compile Include="..\..\CompilerTests.Host\*.cs" Exclude="..\..\CompilerTests.Host\Program.cs" />
-    <!-- ListTest uses Platform.CoreLib.List<T>: the same CoreLib sources as CompilerTests.Host -->
-    <Compile Include="..\..\..\lib\Platform.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+    <Compile Include="..\..\CompilerTests.Host\*.cs" Exclude="..\..\CompilerTests.Host\Program.cs;..\..\CompilerTests.Host\LoaderElfTest.cs;..\..\CompilerTests.Host\LoaderConfigTest.cs" />
+    <!-- ListTest uses M12.CoreLib.List<T>: the same CoreLib sources as CompilerTests.Host -->
+    <Compile Include="..\..\..\lib\M12.CoreLib\*.cs" Link="CoreLib\%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- DriverRulesTest: the rules and Magnos's table, as in CompilerTests.Host -->
+  <ItemGroup>
+    <Compile Include="..\..\..\os\M12.User\Drivers\SystemDrivers.cs" Link="Drivers\%(Filename)%(Extension)" />
+    <ProjectReference Include="..\..\..\os\M12.User.DDK\M12.User.DDK.csproj" />
+  </ItemGroup>
+  <Import Project="..\..\..\abi\Abi.targets" />
+
+  <!-- ExternalTest: a library and the one it references (C# roadmap 4.2) -->
+  <ItemGroup>
+    <ProjectReference Include="..\..\ExternalLibs\M12.TestLibA\M12.TestLibA.csproj" />
   </ItemGroup>
 
 </Project>

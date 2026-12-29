@@ -7,10 +7,15 @@ namespace M12.Bootstrapper
         internal static readonly Icon? AppIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
 
         [STAThread]
-        static void Main()
+        static int Main(string[] args)
         {
+            // the elevated half of "Image to USB" (UsbImage.cs): no window
+            if (args.Length > 0 && args[0] == UsbImage.WriteSwitch)
+                return UsbImage.RunWriter(args);
+
             ApplicationConfiguration.Initialize();
             Application.Run(new MainForm());
+            return 0;
         }
     }
 }

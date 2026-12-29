@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 public static partial class Process
@@ -29,7 +30,7 @@ public static partial class Process
     public const int WAITREASON_DISK = 8;         // reserved, unused - no disk blocking exists in this kernel yet (see WaitQueue.RESERVED_BASE's own matching reservation)
     public const int WAITREASON_SIGSUSPEND = 10;  // in sigsuspend: no wait object - only a signal ends it
     public const int WAITREASON_NOTIFY = 9;       // user-space driver in SYS_NOTIFY_WAIT (ProcessNotify.cs)
-    public const int WAITREASON_FUTEX = 16;       // LAL futex wait (Thread.cs): WaitObject = the word's address; with a timeout also in the sleep queue
+    public const int WAITREASON_FUTEX = 16;       // futex wait (Thread.cs): FutexAddr = the word's address; with a timeout also in the sleep queue
     public const int WAITREASON_THREADGROUP = 17; // a leader that exited before its threads (Thread.cs): on no queue, only the last thread ends it
     public const int WAITREASON_STOPPED = 15;    // (11-14: ProcessFs.cs) job control: stopped (SIGSTOP/SIGTSTP) until SIGCONT - on no queue
 
@@ -355,7 +356,7 @@ public static partial class Process
         // cancelled there - the server replies (EINTR), not the kernel.
         // A stopped process is woken by SIGCONT (or killed) only: anything
         // else just stays pending until it runs again.
-        if (Table[pid].State == STATE_BLOCKED && reason == WAITREASON_STOPPED)
+        if (Table[pid].State == STATE_BLOCKED && (reason == WAITREASON_STOPPED || reason == WAITREASON_HELD))
         {
             X64.RestoreFlags(flags);
             return;
@@ -452,7 +453,7 @@ public static partial class Process
                     if (where != want)
                         bad = bad + InvariantViolation(7, pid, where);
                 }
-                else if (reason == WAITREASON_SIGSUSPEND || reason == WAITREASON_STOPPED || reason == WAITREASON_FSCALL || reason == WAITREASON_FSRECV
+                else if (reason == WAITREASON_SIGSUSPEND || reason == WAITREASON_STOPPED || reason == WAITREASON_HELD || reason == WAITREASON_FSCALL || reason == WAITREASON_FSRECV
                     || reason == WAITREASON_FSHOLD || reason == WAITREASON_FSBARRIER || reason == WAITREASON_THREADGROUP
                     || reason == WAITREASON_VFORK)
                 {
@@ -654,7 +655,7 @@ public static partial class Process
         Scheduler.Enqueue(pid);
     }
 
-    public static void SetSyscallReturn(int pid, int value)
+    public static void SetSyscallReturn(int pid, long value)   // the whole rax (a high shm address)
     {
         if (pid >= 0 && pid < SlotCap && Table[pid].State == STATE_BLOCKED)
         {

@@ -14,6 +14,12 @@ namespace M12.CompilerTests;
 //        nested finally blocks, exceptions out of the iterator body
 //   3xx  the enumerator protocol by hand: MoveNext / Current / Dispose /
 //        Reset / GetEnumerator twice, IEnumerator<T> iterators
+//   4xx  a class's own member next to an explicit interface member of the
+//        same name (`public int Current` + `object IEnumerator.Current`):
+//        separate slots, reached through the class, IEnumerator<int> and
+//        IEnumerator; a struct through `constrained.`; local interfaces;
+//        an interface method implemented by a base class (overridden,
+//        explicit, sealed)
 // Shared compiler-correctness suite: the host CLR is the oracle.
 
 public sealed class ItErr : System.Exception
@@ -54,6 +60,125 @@ public sealed class ItTree<T>
     }
 }
 
+// Both a `public int Current` (the implicit IEnumerator<int>.Current: a
+// sealed virtual) and an explicit `object IEnumerator.Current` - with a
+// different value, so a call that reaches the wrong body is seen.
+public sealed class ItDual : IEnumerator<int>
+{
+    private int _i;
+    private readonly int _n;
+    public int Disposed;
+
+    public ItDual(int n)
+    {
+        _n = n;
+    }
+
+    public int Current => _i * 7;
+
+    object IEnumerator.Current => -_i;
+
+    public bool MoveNext()
+    {
+        if (_i >= _n)
+            return false;
+        _i++;
+        return true;
+    }
+
+    public void Reset()
+    {
+        _i = 0;
+    }
+
+    public void Dispose()
+    {
+        Disposed++;
+    }
+}
+
+public struct ItDualS : IEnumerator<int>
+{
+    private int _i;
+
+    public int Current => _i * 3;
+
+    object IEnumerator.Current => -_i - 1000;
+
+    public bool MoveNext()
+    {
+        _i++;
+        return true;
+    }
+
+    public void Reset()
+    {
+        _i = 0;
+    }
+
+    public void Dispose()
+    {
+    }
+}
+
+public interface IItTyped
+{
+    int Value { get; }
+}
+
+public interface IItBoxed
+{
+    object Value { get; }
+}
+
+public sealed class ItBoth : IItTyped, IItBoxed
+{
+    public int Value => 42;
+
+    object IItBoxed.Value => -42;
+}
+
+public class ItDispBase : System.IDisposable
+{
+    public int Log;
+
+    public virtual void Dispose()
+    {
+        Log += 1;
+    }
+}
+
+public sealed class ItDispDerived : ItDispBase
+{
+    public override void Dispose()
+    {
+        Log += 10;
+    }
+}
+
+public class ItExplBase : IItTyped
+{
+    int IItTyped.Value => 1;
+}
+
+// does not list IItTyped itself: the interface stays mapped to the base's
+// explicit body, not to this unrelated property of the same name
+public sealed class ItExplDerived : ItExplBase
+{
+    public int Value => 2;
+}
+
+public class ItSealedBase : IItTyped
+{
+    public int Value => 3;
+}
+
+// `new virtual`: hides the base's sealed implementation, implements nothing
+public class ItSealedDerived : ItSealedBase
+{
+    public new virtual int Value => 4;
+}
+
 public static class IteratorTest
 {
     private static int pass;
@@ -74,6 +199,7 @@ public static class IteratorTest
         Basics();
         Finallies();
         Protocol();
+        DualMembers();
         return pass;
     }
 
@@ -365,5 +491,106 @@ public static class IteratorTest
         foreach (object o in untyped)
             un += ((GNode)o).V;
         Check(313, 6, un);
+    }
+
+    private static int CurOf<T>(ref T e) where T : IEnumerator<int> => e.Current;
+
+    private static object CurObj<T>(ref T e) where T : IEnumerator => e.Current;
+
+    private static void DualMembers()
+    {
+        ItDual d = new ItDual(3);
+        IEnumerator<int> g = d;
+        IEnumerator u = d;
+        Check(401, 1, d.MoveNext() ? 1 : 0);
+        Check(402, 7, d.Current);                 // the class's own get_Current
+        Check(403, 7, g.Current);                 // IEnumerator<int>.Current
+        Check(404, -1, (int)u.Current);           // the explicit IEnumerator.Current
+        Check(405, 1, u.MoveNext() ? 1 : 0);
+        Check(406, 14, d.Current);
+        Check(407, 14, g.Current);
+        Check(408, -2, (int)u.Current);
+        int sum = 0;
+        foreach (int v in new ItDualEnumerable(4))
+            sum = sum * 10 + v;
+        Check(409, 1234, sum);
+        g.Dispose();
+        Check(410, 1, d.Disposed);
+        u.Reset();
+        Check(411, 0, d.Current);
+
+        ItDualS s = new ItDualS();
+        s.MoveNext();
+        s.MoveNext();
+        Check(412, 6, s.Current);
+        Check(413, 6, CurOf(ref s));              // constrained. callvirt IEnumerator<int>::get_Current
+        Check(414, -1002, (int)CurObj(ref s));    // constrained. callvirt IEnumerator::get_Current
+        IEnumerator<int> sg = s;                  // boxed: the vtable's unboxing stubs
+        IEnumerator su = s;
+        Check(415, 6, sg.Current);
+        Check(416, -1002, (int)su.Current);
+
+        ItBoth b = new ItBoth();
+        IItTyped bt = b;
+        IItBoxed bb = b;
+        Check(417, 42, b.Value);
+        Check(418, 42, bt.Value);
+        Check(419, -42, (int)bb.Value);
+
+        ItDispBase db = new ItDispDerived();
+        System.IDisposable di = db;
+        di.Dispose();
+        Check(420, 10, db.Log);                   // the derived override
+        db.Dispose();
+        Check(421, 20, db.Log);
+
+        ItExplDerived ed = new ItExplDerived();
+        IItTyped et = ed;
+        Check(422, 2, ed.Value);
+        Check(423, 1, et.Value);                  // the base's explicit body
+
+        ItSealedDerived sd = new ItSealedDerived();
+        IItTyped st = sd;
+        Check(424, 4, sd.Value);
+        Check(425, 3, st.Value);                  // the base's sealed implementation
+    }
+}
+
+// foreach over a class whose enumerator has both Current members
+public sealed class ItDualEnumerable
+{
+    private readonly int _n;
+
+    public ItDualEnumerable(int n)
+    {
+        _n = n;
+    }
+
+    public ItDualCounting GetEnumerator() => new ItDualCounting(_n);
+}
+
+public sealed class ItDualCounting : IEnumerator<int>
+{
+    private int _i;
+    private readonly int _n;
+
+    public ItDualCounting(int n)
+    {
+        _n = n;
+    }
+
+    public int Current => _i;
+
+    object IEnumerator.Current => -_i;
+
+    public bool MoveNext() => ++_i <= _n;
+
+    public void Reset()
+    {
+        _i = 0;
+    }
+
+    public void Dispose()
+    {
     }
 }

@@ -34,9 +34,7 @@ public static partial class Process
         stagedFrame = new long[ArgPages];
         if (ArgFramesAlloc(stagedFrame) == 0)
         {
-            Terminal.WriteLine("FATAL: no memory for the argument blocks");
-            X64.Cli();
-            while (true) { X64.Hlt(); }
+            PanicScreen.Stop("FATAL: no memory for the argument blocks");
         }
     }
 
@@ -122,39 +120,31 @@ public static partial class Process
     // the whole call, both stagings): 0 = none, the default environment.
     // Keyed by the caller (pid + 1), like argvWide: a successful execve
     // does not come back to clear it.
-    private static int nativeEnvp;
+    private static long nativeEnvp;
     private static int nativeEnvpOwner;
 
-    public static void SetNativeEnvp(int envp)
+    public static void SetNativeEnvp(long envp)
     {
         nativeEnvp = envp;
         nativeEnvpOwner = GetCurrentId() + 1;
     }
 
-    private static int NativeEnvp()
+    private static long NativeEnvp()
     {
         if (nativeEnvpOwner != GetCurrentId() + 1)
             return 0;
         return nativeEnvp;
     }
 
-    private static int ReadUserInt(int addr)
-    {
-        long v = UserCopy.ReadU32FromUserOrFault(addr);
-        if (v < 0)
-            return -1;
-        return (int)v;
-    }
-
     /// <summary>0, or the errno: EFAULT (unreadable argv slot or string),
     /// E2BIG (more than MAX_ARGS strings or ARG_MAX bytes).</summary>
-    private static int StageArgv(int pathPtr, int argvPtr)
+    private static int StageArgv(int pathPtr, long argvPtr)
     {
         stagedBytes = 0;
         StagedArgc = 0;
         StagedEnvc = 0;
         int wide = TakeArgvWide(GetCurrentId());
-        int envp = TakenEnvp();
+        long envp = TakenEnvp();
         int e = StageKernelPath(pathPtr);
         if (e != 0)
             return e;
@@ -164,20 +154,13 @@ public static partial class Process
         int i = 0;
         while (true)
         {
-            int sp;
-            if (wide != 0)
-            {
-                // LAL execve: 8-byte pointers (above 2 GB: not a user pointer here)
-                if (UserCopy.CanRead(argvPtr + i * 8, 8) == 0)
-                    return Capability.EFAULT;
-                long w = UserCopy.ReadU64FromUser(argvPtr + i * 8);
-                sp = -1;
-                if (w >= 0 && w <= 0x7FFFFFFF)
-                    sp = (int)w;
-            }
-            else
-                sp = ReadUserInt(argvPtr + i * 4);
-            if (sp == -1)
+            // 8-byte pointers, native and LAL alike (64-bit plan step 4.6;
+            // the native ABI had 4-byte ones): a string anywhere in the user
+            // windows - StageUserString checks it, a negative one is EFAULT
+            if (UserCopy.CanRead(argvPtr + (long)i * 8, 8) == 0)
+                return Capability.EFAULT;
+            long sp = UserCopy.ReadU64FromUser(argvPtr + (long)i * 8);
+            if (sp < 0)
                 return Capability.EFAULT;
             if (sp == 0)
                 return StageEnvp(wide, envp);
@@ -204,20 +187,23 @@ public static partial class Process
 
     // LAL execve: envp (8-byte pointers, NULL-terminated) after argv - both
     // share MAX_ARGS and ARG_MAX (E2BIG past them), like Linux's one ARG_MAX.
-    private static int StageEnvp(int wide, int envp)
+    private static int StageEnvp(int wide, long envp)
     {
-        int nenv = NativeEnvp();
+        long nenv = NativeEnvp();
         if (wide == 0 && nenv == 0)
             return StageDefaultEnv();
         if (wide == 0)
         {
             // a native exec / execv / execve with an environment (the M12
-            // shell's exported variables): 4-byte pointers, NULL-terminated
+            // shell's exported variables): 8-byte pointers (step 4.6),
+            // NULL-terminated
             int k = 0;
             while (true)
             {
-                int sp = ReadUserInt(nenv + k * 4);
-                if (sp == -1)
+                if (UserCopy.CanRead(nenv + (long)k * 8, 8) == 0)
+                    return Capability.EFAULT;
+                long sp = UserCopy.ReadU64FromUser(nenv + (long)k * 8);
+                if (sp < 0)
                     return Capability.EFAULT;
                 if (sp == 0)
                     return 0;
@@ -235,16 +221,16 @@ public static partial class Process
         int i = 0;
         while (true)
         {
-            if (UserCopy.CanRead(envp + i * 8, 8) == 0)
+            if (UserCopy.CanRead(envp + (long)i * 8, 8) == 0)
                 return Capability.EFAULT;
-            long w = UserCopy.ReadU64FromUser(envp + i * 8);
+            long w = UserCopy.ReadU64FromUser(envp + (long)i * 8);
             if (w == 0)
                 return 0;
-            if (w < 0 || w > 0x7FFFFFFF)
+            if (w < 0)
                 return Capability.EFAULT;
             if (StagedArgc + StagedEnvc >= MAX_ARGS)
                 return Capability.E2BIG;
-            int e = StageUserString((int)w);
+            int e = StageUserString(w);
             if (e != 0)
                 return e;
             StagedEnvc = StagedEnvc + 1;
@@ -266,24 +252,15 @@ public static partial class Process
         return 0;
     }
 
-    private static unsafe void StageDefaultVar(string s)
+    // (s is ASCII)
+    private static void StageDefaultVar(string s)
     {
-        int n = 0;
-        // a kernel string literal is NUL-terminated bytes (Terminal.PutString)
-        fixed (char* p = s)
-        {
-            byte* b = (byte*)p;
-            while (b[n] != 0)
-                n = n + 1;
-            if (stagedBytes + n + 1 > ARG_MAX || StagedArgc + StagedEnvc >= MAX_ARGS)
-                return;                         // no room: no default, not an error
-            int i = 0;
-            while (i <= n)
-            {
-                StagePutByte(stagedBytes + i, b[i]);
-                i = i + 1;
-            }
-        }
+        int n = s.Length;
+        if (stagedBytes + n + 1 > ARG_MAX || StagedArgc + StagedEnvc >= MAX_ARGS)
+            return;                         // no room: no default, not an error
+        for (int i = 0; i < n; i++)
+            StagePutByte(stagedBytes + i, s[i]);
+        StagePutByte(stagedBytes + n, 0);
         stagedBytes = stagedBytes + n + 1;
         StagedEnvc = StagedEnvc + 1;
     }
@@ -312,7 +289,7 @@ public static partial class Process
 
     // One user string, NUL included, onto the end of the staging block:
     // EFAULT for a bad pointer, E2BIG when it does not fit in ARG_MAX.
-    private static int StageUserString(int strPtr)
+    private static int StageUserString(long strPtr)
     {
         if (strPtr == 0)
             return Capability.EFAULT;
@@ -479,7 +456,7 @@ public static partial class Process
         return Table[pid].Argc;
     }
 
-    public static int GetArg(int index, int userBuf, int maxLen)
+    public static int GetArg(int index, long userBuf, int maxLen)
     {
         int pid = GetCurrentId();
         if (pid < 0 || pid >= SlotCap)

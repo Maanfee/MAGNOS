@@ -1,3 +1,6 @@
+using X64 = M12.Arch.Common.X64;
+using M12.Compiler.Core;
+
 namespace M12.Kernel;
 
 /// <summary>
@@ -18,6 +21,9 @@ namespace M12.Kernel;
 ///   - blocking, sleeping or yielding keeps the level (interactive work
 ///     stays on top);
 ///   - level L gets a BASE_SLICE << L tick slice (lower = longer);
+///   - a process of a higher level made ready on a CPU takes it at that CPU's
+///     next tick (1 ms), not at the end of the running one's slice (up to
+///     80 ms); the preempted one keeps what is left of its slice;
 ///   - every BOOST_TICKS every process returns to level 0 (no starvation).
 ///
 /// When nothing is ready, IdleUntilRunnable idles with no current process
@@ -57,8 +63,8 @@ public static class Scheduler
     public const int WHERE_SLEEPING = 3;
     public const int WHERE_BLOCKED = 4;
 
-    private static int[] Where;
-    private static int[] Level;
+    private static int[]? Where;
+    private static int[]? Level;
 
     // Ready queues, one set per CPU (stage 6): queue q's level lv is the
     // circular FIFO (q * NPRIO + lv), MAX entries each, flat in ReadyRing.
@@ -67,14 +73,16 @@ public static class Scheduler
     // one (Place); a CPU takes from its own queue first, then steals from the
     // longest. The slice left is per CPU (its area's PCPU_SLICE).
     private static int NQ;                 // queues = the CPUs SMP found
-    private static int[] ReadyRing;
-    private static int[] RHead;
-    private static int[] RTail;
-    private static int[] RCount;
-    private static int[] QCount;           // [q] entries over its levels
-    private static int[] QueueOf;          // [pid] its queue while READY
-    private static int[] LastCpu;          // [pid] where it last ran (-1 never)
-    private static int[] RunningOn;        // [pid] the CPU running it (-1 none)
+    private static int[]? ReadyRing;
+    private static int[]? RHead;
+    private static int[]? RTail;
+    private static int[]? RCount;
+    private static int[]? QCount;           // [q] entries over its levels
+    private static int[]? QueueOf;          // [pid] its queue while READY
+    private static int[]? SliceLeft;        // [pid] ticks left of the slice a higher level cut short (0: a fresh one)
+    private static int[]? LastCpu;          // [pid] where it last ran (-1 never)
+    private static int[]? RunningOn;        // [pid] the CPU running it (-1 none)
+    private static long[]? ReadySince;      // [pid] when it last became READY (Clock.NowUs)
     private static int ReadyTotal;
     private static int steals;
     private static int wakes;
@@ -114,8 +122,10 @@ public static class Scheduler
         RCount = new int[NQ * NPRIO];
         QCount = new int[NQ];
         QueueOf = new int[MAX];
+        SliceLeft = new int[MAX];
         LastCpu = new int[MAX];
         RunningOn = new int[MAX];
+        ReadySince = new long[MAX];
         SleepOrder = new int[MAX];
         VerifyReadySeen = new int[MAX];
         VerifyReadyLevel = new int[MAX];
@@ -255,11 +265,13 @@ public static class Scheduler
                 // longer than the shortest queue) while another idled -
                 // `smpsched` #2 in `test all`, where slots are reused a lot
                 LastCpu[pid] = -1;
+                SliceLeft[pid] = 0;
             }
             if (w == WHERE_RUNNING && RunningOn[pid] >= 0)
                 RunningOn[pid] = -1;                    // its CPU puts it back (Reschedule)
             int q = Place(pid);
             RingPush(q, Level[pid], pid);
+            ReadySince[pid] = Clock.NowUs();
             Where[pid] = WHERE_READY;
             if (q != SMP.CurrentCpu())
                 wakes = wakes + 1;
@@ -299,6 +311,9 @@ public static class Scheduler
             Where[pid] = WHERE_RUNNING;
             RunningOn[pid] = me;
             LastCpu[pid] = me;
+            long waited = Clock.NowUs() - ReadySince[pid];
+            if (waited > 0)                             // (the CPUs' clocks: a few us apart)
+                Process.AccountWaited(pid, waited);
         }
         KLock.Release(KLock.Sched, flags);
         return pid;
@@ -487,7 +502,14 @@ public static class Scheduler
         // own RFLAGS (IF=1): a tick between SetCurrentId and the switch would
         // otherwise see a half-switched current process.
         X64.Cli();
-        SetSlice(BASE_SLICE << Level[next]);
+        // the rest of a slice cut short by a higher level, else a fresh one
+        // (without the rest, one cut short each time would never use a whole
+        // slice, so never sink; at most its level's: the boost raises levels)
+        int slice = BASE_SLICE << Level[next];
+        if (SliceLeft[next] > 0 && SliceLeft[next] < slice)
+            slice = SliceLeft[next];
+        SliceLeft[next] = 0;
+        SetSlice(slice);
         Prof.NoteRun(next);
         int flags = KLock.Acquire(KLock.Sched);
         Where[next] = WHERE_RUNNING;
@@ -512,7 +534,8 @@ public static class Scheduler
 
     /// <summary>process.asm m12_cpu_idle_switch: this CPU's own stack (gs:
     /// PCPU_KSTACK), then IdleBody.</summary>
-    public static void IdleOnOwnStack() { }
+    [Native(TargetArchitecture.X64, "m12_cpu_idle_switch")]
+    public static extern void IdleOnOwnStack();
 
     /// <summary>The idle loop of every CPU (on its own stack): with the big
     /// kernel lock, a process from its queue (or a stolen one) - Dispatch
@@ -757,6 +780,26 @@ public static class Scheduler
         KLock.Release(KLock.Sched, flags);
     }
 
+    // 1 = a process of a higher level than cur waits in this CPU's queue: a
+    // sleeper or a waiter just woken (interactive work), cur CPU-bound. It
+    // waited for the end of cur's slice, so with every CPU busy each 1 ms
+    // sleep took up to 80 ms (`cthread` on two CPUs: 24 s, 5 s on eight).
+    // Under the big kernel lock, as every change of the queues.
+    private static int HigherReady(int cur)
+    {
+        int q = SMP.CurrentCpu();
+        if (q >= NQ)
+            return 0;
+        int lv = 0;
+        while (lv < Level[cur])
+        {
+            if (RCount[q * NPRIO + lv] > 0)
+                return 1;
+            lv = lv + 1;
+        }
+        return 0;
+    }
+
     private static void PreemptIfNeeded()
     {
         int cur = Process.GetCurrentId();
@@ -764,11 +807,18 @@ public static class Scheduler
             return;
         int left = Slice() - 1;
         SetSlice(left);
-        if (left > 0)
+        int higher = left > 0 ? HigherReady(cur) : 0;
+        if (left > 0 && higher == 0)
             return;
         // preemption off on this CPU (a spinlock held): marked due instead
         if (Preemption.MayPreempt() == 0)
             return;
+        if (higher != 0)
+        {
+            SliceLeft[cur] = left;
+            Reschedule(cur);
+            return;
+        }
         // Whole slice used: CPU-bound behaviour, one level down - except the
         // VFS server: every file syscall of every process waits for it, so a
         // system server is never demoted below the processes it serves (it

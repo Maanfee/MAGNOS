@@ -1,3 +1,4 @@
+using X64 = M12.Arch.Common.X64;
 namespace M12.Kernel;
 
 /// <summary>
@@ -86,8 +87,8 @@ public static partial class Process
         public int PendingReap;      // child to reap after parent is back in its own CR3
         public int ImageStart;       // private user image [start, end)
         public int ImageEnd;
-        public int HeapStart;        // reserved for future sbrk / mmap
-        public int HeapEnd;
+        public long HeapStart;       // the sbrk heap (the high window)
+        public long HeapEnd;
         // Real i64/u64 kernel migration: long, matching
         // Clock.NowMs (a 64-bit millisecond count; once PIT.Ticks, an int32
         // wraparound bug this fixes - a 24.8-day-uptime deadline
@@ -104,7 +105,7 @@ public static partial class Process
         public int StopState;        // 0 running, 1 stopped while blocked (still in its wait), 2 stopped (WAITREASON_STOPPED)
         public int WaitOptions;      // while BLOCKED in waitpid: WNOHANG | WUNTRACED
         public int ExHandler;        // SYS_EX_HANDLER: user routine a #DE / null-page #PF resumes at (0 = kill)
-        public int ExDepthAddr;      // ... only while the user word here (m12_ex_sp) is non-zero
+        public long ExDepthAddr;        // ... only while the user word here (TCB_EX_SP) is non-zero
 
         // ---- step 4: what were side tables indexed by slot (docs/EN/ProcessList.md),
         // grouped by the file that owns them; idle values set by NewBlock ----
@@ -119,6 +120,8 @@ public static partial class Process
         // ProcessAccounting.cs / ProcessTimer.cs / ProcessNotify.cs / ProcessVfork.cs / ProcessSvc.cs
         public long CpuTicks;        // ticks its process ran
         public long ChildTicks;      // ticks of its reaped children (and theirs)
+        public long WaitedUs;        // the time it was READY and no CPU ran it
+        public long ChildWaitedUs;   // the same of its reaped children (and theirs)
         public long LastWaitTicks;   // the total of the child its last wait reaped
         public long AlarmEnd;        // tick SIGALRM is due, 0 = disarmed
         public long AlarmInterval;   // re-arm interval in ms, 0 = one shot
@@ -132,11 +135,14 @@ public static partial class Process
         public long SvcAlarmAt;
         // Thread.cs / LalSignal.cs
         public int ThreadLeader;     // leader + 1 of a thread, 0 = its own leader (a process)
+        public int Held;             // 1 = TC_STOP holds it outside user code (NativeThread.cs)
+        public int HoldOwner;        // (a leader) the thread that stopped the program + 1, 0 none
         public int GroupSize;        // (a leader) live members, the leader included (0 = 1)
         public int LeaderExited;     // (a leader) 1: exit() with threads left - waits for them
         public long RobustHead;      // set_robust_list
         public int FutexSeq;         // arrival order of a waiter (FIFO wakes)
         public int FutexMm;          // the address space it waits in
+        public long FutexAddr;       // the futex word it waits on (64 bits, step 4.4)
         public int FutexBits;        // FUTEX_WAIT_BITSET mask
         public long AltSp;
         public long AltSize;
@@ -146,18 +152,18 @@ public static partial class Process
         public long LalPollEnd;     // its deadline (ticks), -1 none
         public int LalPollMasked;   // ppoll/pselect6 with a mask: 1 while it waits with it
         public int LalPollSaved;    // the mask to restore when the call ends
-        public int LalSelRd;        // select: its read / write fd_sets and their bytes (0: poll) -
-        public int LalSelWr;        // emptied when it times out
+        public long LalSelRd;       // select: its read / write fd_sets and their bytes (0: poll) -
+        public long LalSelWr;       // emptied when it times out
         public int LalSelBytes;
         public int LalPost;
-        public int LalStatusPtr;    // wait4's int* status
-        public int LalRusagePtr;    // wait4's struct rusage *
+        public long LalStatusPtr;   // wait4's int* status
+        public long LalRusagePtr;   // wait4's struct rusage *
         public int LalNr;           // the Linux number of the LAL syscall in flight
-        public int LalRemPtr;       // nanosleep's rem (LP_SLEEP)
+        public long LalRemPtr;      // nanosleep's rem (LP_SLEEP)
         public long LalSleepEnd;    // its wake-up tick
-        public int LalClearTid;     // set_tid_address: zeroed at exit
+        public long LalClearTid;    // set_tid_address: zeroed at exit (64 bits, step 4.5)
         public int LalLast;         // 1: its syscalls are LAL ones (`syscall`) - restarts re-issue LalNr
-        public int LalMapAt;        // a file mapping being read in (LP_MMAP)
+        public long LalMapAt;       // a file mapping being read in (LP_MMAP)
         public int LalMapLen;
         public int LalMapProt;
         public long LalMapOff;      // its file offset (LP_MMAPSH: the page cache needs it)
@@ -166,14 +172,14 @@ public static partial class Process
         public int FsKind;
         public int FsSeqOf;
         public int FsNum;
-        public int FsA1;
-        public int FsA2;
-        public int FsA3;
+        public long FsA1;                        // 64 bits: a buffer above 4 GB (step 4.4)
+        public long FsA2;
+        public long FsA3;
         public int FsPathMask;
-        public int FsOther;
-        public int FsX1;             // SYS_SOCKCALL arguments 4..6 (VR_X1..VR_X3)
-        public int FsX2;
-        public int FsX3;
+        public long FsOther;         // 64 bits (step 4.9): select's write set, a socket pointer
+        public long FsX1;            // SYS_SOCKCALL arguments 4..6 (VR_X1..VR_X3), 64 bits
+        public long FsX2;
+        public long FsX3;
         public int FsCancel;
         public int FsKnown;          // the server may hold state for this slot
         public int FsExitPending;
@@ -244,9 +250,14 @@ public static partial class Process
 
     /// <summary>a, made n long: its entries kept, the new ones 0 (a null: all new).
     /// The tables that grow with the slots use it (GrowSlots).</summary>
+    /// <summary>A copy of a, n long (the rest zero); null when the kernel
+    /// heap cannot give it - the caller keeps a (every Grow is all or
+    /// nothing: no table is published before all of them are had).</summary>
     public static int[] GrowInts(int[] a, int n)
     {
         int[] b = new int[n];
+        if (b == null)
+            return null;
         if (a != null)
         {
             int m = a.Length;
@@ -265,6 +276,8 @@ public static partial class Process
     public static long[] GrowLongs(long[] a, int n)
     {
         long[] b = new long[n];
+        if (b == null)
+            return null;
         if (a != null)
         {
             int m = a.Length;
@@ -311,9 +324,11 @@ public static partial class Process
             return 0;
         cap = i;
         Table = t;                           // first: the tables below look slots up (MmOf)
-        Signal.Grow(cap);
-        IPC.Grow(cap);
-        VMA.Grow(cap);
+        // each table grows all or nothing; one that cannot (the kernel heap
+        // is full) leaves SlotCap as it was - the tables that did grow are
+        // only longer, and a later try grows the rest (EAGAIN meanwhile)
+        if (Signal.Grow(cap) == 0 || IPC.Grow(cap) == 0 || VMA.Grow(cap) == 0)
+            return 0;
         int s = old;
         while (s < cap)
         {
@@ -350,9 +365,7 @@ public static partial class Process
             Table[i] = NewBlock(i);
             if (Table[i] == null)
             {
-                Terminal.WriteLine("FATAL: no memory for the process table");
-                X64.Cli();
-                while (true) { X64.Hlt(); }
+                PanicScreen.Stop("FATAL: no memory for the process table");
             }
             SetState(i, STATE_EMPTY);
             Table[i].Parent = -1;
@@ -411,7 +424,7 @@ public static partial class Process
 
     /// <summary>The current process's heap [start, program break) - its user
     /// heap window: the kernel never touches memory past the break.</summary>
-    public static int CurrentHeapStart()
+    public static long CurrentHeapStart()
     {
         int pid = GetCurrentId();
         if (pid < 0 || pid >= SlotCap)
@@ -419,7 +432,7 @@ public static partial class Process
         return Table[MemOf(pid)].HeapStart;
     }
 
-    public static int CurrentHeapEnd()
+    public static long CurrentHeapEnd()
     {
         int pid = GetCurrentId();
         if (pid < 0 || pid >= SlotCap)
@@ -763,6 +776,32 @@ public static partial class Process
         SetCurrentId(-1);
     }
 
+    /// <summary>The kernel's own page tables (0 before Initialize).</summary>
+    public static long KernelTables()
+    {
+        return KernelCr3;
+    }
+
+    /// <summary>Before the kernel reads what the loader put in memory (a boot
+    /// module) by its physical address in a system call: the kernel's own page
+    /// tables loaded, the caller's returned for LeaveKernelTables. The loader
+    /// may put it anywhere below 2 GB - also inside the user windows, which a
+    /// process's tables do not map to it. Under the big kernel lock; no user
+    /// pointer may be used in between.</summary>
+    public static long EnterKernelTables()
+    {
+        long was = X64.ReadCR3();
+        if (KernelCr3 != 0 && was != KernelCr3)
+            X64.WriteCR3(KernelCr3);
+        return was;
+    }
+
+    public static void LeaveKernelTables(long was)
+    {
+        if (X64.ReadCR3() != was)
+            X64.WriteCR3(was);
+    }
+
     /// <summary>This CPU on the kernel's own address space (idle, parked):
     /// it holds no process's page tables - another CPU may reap that
     /// process and free them (AddressSpace.Free) while this one idles; a
@@ -774,80 +813,5 @@ public static partial class Process
         if (X64.ReadCR3() != KernelCr3)
             X64.WriteCR3(KernelCr3);
         CpuArea.Set64(SMP.CurrentCpu(), M12.Abi.PerCpu.PCPU_CR3, KernelCr3);
-    }
-
-    public static int GetEntryInit()
-    {
-        return 0;
-    }
-
-    public static int GetEntryA()
-    {
-        return 0;
-    }
-
-    public static int GetEntryB()
-    {
-        return 0;
-    }
-
-    public static int GetEntryLogger()
-    {
-        return 0;
-    }
-
-    public static int GetEntryEcho()
-    {
-        return 0;
-    }
-
-    public static int GetEntryKb()
-    {
-        return 0;
-    }
-
-    public static int GetEntryIsolationChild()
-    {
-        return 0;
-    }
-
-    public static int GetEntryKernelFaultChild()
-    {
-        return 0;
-    }
-
-    public static int GetEntryKernelWriteFaultChild()
-    {
-        return 0;
-    }
-
-    public static int GetEntryRoFaultChild()
-    {
-        return 0;
-    }
-
-    public static int GetEntryIpcChild()
-    {
-        return 0;
-    }
-
-    public static int GetEntryPortChild()
-    {
-        return 0;
-    }
-
-    public static int GetEntryBackgroundWorker()
-    {
-        return 0;
-    }
-
-    public static int GetEntryPortWorker()
-    {
-        return 0;
-    }
-
-    public static int GetEntryPipeCat()
-    {
-        return 0;
     }
 }

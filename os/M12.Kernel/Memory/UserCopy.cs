@@ -1,3 +1,5 @@
+using M12.Compiler.Core;
+
 namespace M12.Kernel;
 
 /// <summary>
@@ -61,35 +63,35 @@ public static class UserCopy
     public const int FAULT = -1;
     /// <summary>CopyStringFromUser: the string (valid) did not fit maxLen.</summary>
     public const int TOOLONG = -2;
-    /// <summary>CopyIovecFromUser: an entry has a negative length, a base
-    /// outside the user window, or the total length overflows.</summary>
-    public const int INVALID = -3;
 
-    // ---- iovec layout (user memory) ----
-    // An iovec array is `count` consecutive 8-byte entries:
-    //   +0  int32  base  (user pointer; ignored when len == 0)
-    //   +4  int32  len   (bytes, >= 0)
-    // 32-bit fields because every user pointer in this ABI is 32-bit (the
-    // user window ends at 1GB) - the same width as an argv slot.
-    public const int IOVEC_ENTRY_SIZE = 8;
-    public const int IOVEC_MAX = 64;
+    // Fault-safe user-memory access (x64.asm, exception table): private, so that nothing
+    // reaches user memory without this class's range check first.
+    /// <summary>Copy len bytes; 0, or -1 if a user page faulted.</summary>
+    [Native(TargetArchitecture.X64, "m12_x64_uaccess_copy")]
+    private static extern int UaccessCopy(long dst, long src, int len);
+    /// <summary>Copy a C string, at most max bytes incl. NUL: length, -2 too long, -1 fault.</summary>
+    [Native(TargetArchitecture.X64, "m12_x64_uaccess_strncpy")]
+    private static extern int UaccessStrncpy(long dst, long src, int max);
+    /// <summary>Length of a C string within max bytes: length, -2 no NUL, -1 fault.</summary>
+    [Native(TargetArchitecture.X64, "m12_x64_uaccess_strnlen")]
+    private static extern int UaccessStrnlen(long src, int max);
 
     // ---- validation (early checks; see the class comment) ----
 
     /// <summary>1 iff [userPtr, userPtr+len) is readable user memory of the current process.</summary>
-    public static int CanRead(int userPtr, int len)
+    public static int CanRead(long userPtr, int len)
     {
         return UserAccess.IsValidUserBuffer(userPtr, len);
     }
 
     /// <summary>1 iff [userPtr, userPtr+len) is writable user memory (resolves COW first).</summary>
-    public static int CanWrite(int userPtr, int len)
+    public static int CanWrite(long userPtr, int len)
     {
         return UserAccess.IsValidUserBufferForWrite(userPtr, len);
     }
 
     /// <summary>1 iff userPtr is a NUL-terminated user string (bounded by UserAccess.MaxStringLen).</summary>
-    public static int IsValidString(int userPtr)
+    public static int IsValidString(long userPtr)
     {
         return UserAccess.IsValidUserCString(userPtr);
     }
@@ -121,7 +123,7 @@ public static class UserCopy
 
     /// <summary>copy_from_user: len bytes from user userSrc into kernel
     /// kernelDst. OK or FAULT (see the class comment).</summary>
-    public static int CopyFromUser(long kernelDst, int userSrc, int len)
+    public static int CopyFromUser(long kernelDst, long userSrc, int len)
     {
         if (len == 0)
             return OK;
@@ -130,7 +132,7 @@ public static class UserCopy
         if (UserAccess.IsUserRange(userSrc, len) == 0)
             return FAULT;
         UserAccess.BeginUaccess(userSrc, len);
-        int cr = X64.UaccessCopy(kernelDst, (long)userSrc, len);
+        int cr = UaccessCopy(kernelDst, (long)userSrc, len);
         UserAccess.EndUaccess();
         if (cr != 0)
             return FAULT;
@@ -139,7 +141,7 @@ public static class UserCopy
 
     /// <summary>copy_to_user: len bytes from kernel kernelSrc into user
     /// userDst. OK or FAULT (a prefix may have been written).</summary>
-    public static int CopyToUser(int userDst, long kernelSrc, int len)
+    public static int CopyToUser(long userDst, long kernelSrc, int len)
     {
         if (len == 0)
             return OK;
@@ -148,7 +150,7 @@ public static class UserCopy
         if (UserAccess.IsUserRange(userDst, len) == 0)
             return FAULT;
         UserAccess.BeginUaccess(userDst, len);
-        int cw = X64.UaccessCopy((long)userDst, kernelSrc, len);
+        int cw = UaccessCopy((long)userDst, kernelSrc, len);
         UserAccess.EndUaccess();
         if (cw != 0)
             return FAULT;
@@ -161,7 +163,7 @@ public static class UserCopy
     /// the class comment. A copied-in path argument (kernel memory) is
     /// copied the same way.
     /// </summary>
-    public static int CopyStringFromUser(long kernelDst, int userSrc, int maxLen)
+    public static int CopyStringFromUser(long kernelDst, long userSrc, int maxLen)
     {
         if (maxLen <= 0 || kernelDst <= 0)
             return FAULT;
@@ -169,7 +171,7 @@ public static class UserCopy
         if (limit <= 0)
             return FAULT;
         UserAccess.BeginUaccess(userSrc, limit);
-        int r = X64.UaccessStrncpy(kernelDst, (long)userSrc, limit);
+        int r = UaccessStrncpy(kernelDst, (long)userSrc, limit);
         UserAccess.EndUaccess();
         if (r == -1)
             return FAULT;
@@ -187,13 +189,13 @@ public static class UserCopy
     /// <summary>Length of a user C string (excluding NUL), or FAULT - no NUL
     /// within UserAccess.MaxStringLen bytes, or one not inside a user
     /// window, or a fault. A copied-in path argument works too.</summary>
-    public static int StrLenUser(int userSrc)
+    public static int StrLenUser(long userSrc)
     {
         int limit = UserStringLimit(userSrc, UserAccess.MaxStringLen);
         if (limit <= 0)
             return FAULT;
         UserAccess.BeginUaccess(userSrc, limit);
-        int r = X64.UaccessStrnlen((long)userSrc, limit);
+        int r = UaccessStrnlen((long)userSrc, limit);
         UserAccess.EndUaccess();
         if (r < 0)
             return FAULT;
@@ -204,7 +206,7 @@ public static class UserCopy
     /// within maxLen bytes (NUL included): the length, TOOLONG (no NUL in
     /// maxLen bytes) or FAULT (unreadable, or the string runs out of its
     /// user window first).</summary>
-    public static int StrLenUserMax(int userSrc, int maxLen)
+    public static int StrLenUserMax(long userSrc, int maxLen)
     {
         if (maxLen <= 0)
             return TOOLONG;
@@ -212,7 +214,7 @@ public static class UserCopy
         if (limit <= 0)
             return FAULT;
         UserAccess.BeginUaccess(userSrc, limit);
-        int r = X64.UaccessStrnlen((long)userSrc, limit);
+        int r = UaccessStrnlen((long)userSrc, limit);
         UserAccess.EndUaccess();
         if (r == -1)
             return FAULT;
@@ -228,14 +230,14 @@ public static class UserCopy
     // How many bytes from userSrc a string may span: maxLen, cut at the end
     // of the user window it starts in (so the scan can never walk past it
     // into the kernel mappings between windows). 0 = not a user address.
-    private static int UserStringLimit(int userSrc, int maxLen)
+    private static int UserStringLimit(long userSrc, int maxLen)
     {
-        int end = UserAccess.UserWindowEnd(userSrc);
+        long end = UserAccess.UserWindowEnd(userSrc);
         if (end == 0)
             return 0;
-        int room = end - userSrc;
+        long room = end - userSrc;
         if (room < maxLen)
-            return room;
+            return (int)room;
         return maxLen;
     }
 
@@ -243,7 +245,7 @@ public static class UserCopy
 
     /// <summary>One user byte (0..255), or FAULT. A copied-in path argument
     /// (kernel memory) reads directly.</summary>
-    public static int ReadU8FromUser(int userPtr)
+    public static int ReadU8FromUser(long userPtr)
     {
         long s = Scratch();
         if (s == 0 || CopyFromUser(s, userPtr, 1) != OK)
@@ -252,7 +254,7 @@ public static class UserCopy
     }
 
     /// <summary>Write one user byte. OK or FAULT.</summary>
-    public static int WriteU8ToUser(int userPtr, int b)
+    public static int WriteU8ToUser(long userPtr, int b)
     {
         long s = Scratch();
         if (s == 0)
@@ -266,7 +268,7 @@ public static class UserCopy
     /// the 4 bytes cannot be read - a fault can never pass for a real 0
     /// (the old ReadU32FromUser returned 0 for both). Callers check < 0.
     /// </summary>
-    public static long ReadU32FromUserOrFault(int userPtr)
+    public static long ReadU32FromUserOrFault(long userPtr)
     {
         long s = Scratch();
         if (s == 0 || CopyFromUser(s, userPtr, 4) != OK)
@@ -276,13 +278,13 @@ public static class UserCopy
 
     /// <summary>A user int32 into the 4 kernel bytes at kernelDst: OK or
     /// FAULT (for a value that must not be confused with a real 0).</summary>
-    public static int ReadU32FromUserTo(long kernelDst, int userPtr)
+    public static int ReadU32FromUserTo(long kernelDst, long userPtr)
     {
         return CopyFromUser(kernelDst, userPtr, 4);
     }
 
     /// <summary>Write a user int32 (any alignment). OK or FAULT.</summary>
-    public static int WriteU32ToUser(int userPtr, int value)
+    public static int WriteU32ToUser(long userPtr, int value)
     {
         long s = Scratch();
         if (s == 0)
@@ -292,7 +294,7 @@ public static class UserCopy
     }
 
     /// <summary>A user int64; 0 if unreadable (see ReadU32FromUser).</summary>
-    public static long ReadU64FromUser(int userPtr)
+    public static long ReadU64FromUser(long userPtr)
     {
         long s = Scratch();
         if (s == 0 || CopyFromUser(s, userPtr, 8) != OK)
@@ -301,64 +303,13 @@ public static class UserCopy
     }
 
     /// <summary>Write a user int64. OK or FAULT.</summary>
-    public static int WriteU64ToUser(int userPtr, long value)
+    public static int WriteU64ToUser(long userPtr, long value)
     {
         long s = Scratch();
         if (s == 0)
             return FAULT;
         Memory.WriteU64(s, value);
         return CopyToUser(userPtr, s, 8);
-    }
-
-    // ---- iovec ----
-
-    /// <summary>
-    /// Copy a user iovec array (layout above) of `count` entries into
-    /// kernelDst (count * IOVEC_ENTRY_SIZE bytes, same layout) and check
-    /// every entry: len >= 0, a non-empty entry's [base, base+len) lies in
-    /// one user window, and the total length fits an int. The array is
-    /// read once (copy-in) and only the kernel copy is checked and used, so
-    /// a process changing its iovec after the check changes nothing. The
-    /// individual buffers are accessed later, fault-safe, by CopyToUser /
-    /// CopyFromUser. Returns count, FAULT (array itself unreadable / bad
-    /// args) or INVALID (bad entry).
-    /// </summary>
-    public static int CopyIovecFromUser(long kernelDst, int userIov, int count)
-    {
-        if (count < 0 || count > IOVEC_MAX || kernelDst <= 0)
-            return FAULT;
-        if (count == 0)
-            return 0;
-        if (CopyFromUser(kernelDst, userIov, count * IOVEC_ENTRY_SIZE) != OK)
-            return FAULT;
-        int total = 0;
-        int i = 0;
-        while (i < count)
-        {
-            int b = IovecBase(kernelDst, i);
-            int l = IovecLen(kernelDst, i);
-            if (l < 0)
-                return INVALID;
-            if (l > 0 && UserAccess.IsUserRange(b, l) == 0)
-                return INVALID;
-            if (l > 0x7FFFFFFF - total)
-                return INVALID;
-            total = total + l;
-            i = i + 1;
-        }
-        return count;
-    }
-
-    /// <summary>Entry i's base pointer from a kernel copy made by CopyIovecFromUser.</summary>
-    public static int IovecBase(long kernelIov, int i)
-    {
-        return Memory.ReadU32(kernelIov + (long)i * IOVEC_ENTRY_SIZE);
-    }
-
-    /// <summary>Entry i's length from a kernel copy made by CopyIovecFromUser.</summary>
-    public static int IovecLen(long kernelIov, int i)
-    {
-        return Memory.ReadU32(kernelIov + (long)i * IOVEC_ENTRY_SIZE + 4);
     }
 
     // ---- in-place path parsing ----
@@ -373,7 +324,7 @@ public static class UserCopy
     /// end-of-string - never a kernel page fault. A kernel address whose
     /// page is not present also reads as 0.
     /// </summary>
-    public static int PathByte(int addr)
+    public static int PathByte(long addr)
     {
         if (addr <= 0)
             return 0;
